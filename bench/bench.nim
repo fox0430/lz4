@@ -8,8 +8,9 @@
 ## tests/datagen.nim. Files given on the command line (for example the
 ## Silesia corpus in tests/data/) are measured instead, one by one.
 ## Speeds are MB/s of uncompressed data, best of several runs; the ratio
-## is compressed / original. Frame decompression writes into a buffer
-## made beforehand on both sides (FrameDecoder and LZ4F_decompress);
+## is compressed / original. Both sides decompress the same data, the
+## blocks and frames made by this library. Frame decompression writes into
+## a buffer made beforehand on both sides (FrameDecoder and LZ4F_decompress);
 ## decompressFrame, which grows its result, is compared with the same
 ## liblz4 speed. Level 12 is skipped for inputs above 16 MiB (it is
 ## slow), and linked frames for inputs of 64 KiB or less (compressFrame
@@ -67,6 +68,20 @@ proc row(what: string, ours, lib: float) =
       "    -   "
   echo &"  {what:<34} {ours:9.1f} {lib:9.1f}   {pct}"
 
+# Untimed checks that output decodes to the input: of liblz4's, so that a
+# broken or mislinked liblz4 fails instead of printing ratios for output
+# that does not decode, and of ours after the timed runs, which check only
+# the length.
+
+proc checkLibBlock(blk, expected: openArray[byte]) =
+  let (ok, d) = libDecompress(blk, expected.len)
+  doAssert ok and d == expected, "liblz4's block does not decode"
+
+proc checkLibFrame(frame, expected: openArray[byte]) =
+  let (ok, consumed, d) = libDecompressFrame(frame, maxOutput = expected.len)
+  doAssert ok and consumed == frame.len and d == expected,
+    "liblz4's frame does not decode"
+
 proc frameRows(data: seq[byte], label: string, opts: FrameOptions) =
   ## Frame compression and decompression of `data` with `opts`.
   var f, lf: seq[byte]
@@ -81,6 +96,7 @@ proc frameRows(data: seq[byte], label: string, opts: FrameOptions) =
       lf = libCompressFrame(data, opts.level, not opts.blockIndependent),
   )
   row(&"frame compress ({label})", cs, lcs)
+  checkLibFrame(lf, data)
   # Room for the content and one block: FrameDecoder makes room for a whole
   # block (64 KiB) before it decodes one.
   var o = newSeqOfCap[byte](data.len + 65536)
@@ -142,11 +158,13 @@ proc benchData(name: string, data: seq[byte]) =
   let lds = measure(
     data.len,
     proc() =
-      let n = LZ4_decompress_safe(lc[0].addr, out1[0].addr, lc.len.cint, out1.len.cint)
+      let n = LZ4_decompress_safe(c[0].addr, out1[0].addr, c.len.cint, out1.len.cint)
       doAssert n == data.len
     ,
   )
   row("block decompress (one block)", ds, lds)
+  doAssert decompressBlockInto(c, out1) == data.len and out1 == data
+  checkLibBlock(lc, data)
   echo &"  {\"ratio (one block)\":<34} {c.len / data.len:9.4f} {lc.len / data.len:9.4f}"
   # 64 KiB blocks (the 16-bit table), as in the default frame.
   var cparts, lparts: seq[seq[byte]]
@@ -181,12 +199,18 @@ proc benchData(name: string, data: seq[byte]) =
     data.len,
     proc() =
       var n = 0
-      for p in lparts:
+      for p in cparts:
         n += LZ4_decompress_safe(p[0].unsafeAddr, buf[0].addr, p.len.cint, buf.len.cint)
       doAssert n == data.len
     ,
   )
   row("block decompress (64 KiB blocks)", ds64, lds64)
+  var i = 0
+  for s in parts(data.len, 65536):
+    let n = decompressBlockInto(cparts[i], buf)
+    doAssert buf.toOpenArray(0, n - 1) == data.toOpenArray(s.a, s.b)
+    checkLibBlock(lparts[i], data.toOpenArray(s.a, s.b))
+    inc i
   var csum, lsum = 0
   for p in cparts:
     csum += p.len
@@ -221,11 +245,93 @@ proc benchData(name: string, data: seq[byte]) =
         hcLib = libCompressHC(data, level),
     )
     row(&"HC level {level} compress (one block)", hs, lhs)
+    checkLibBlock(hcLib, data)
     let label = "ratio (HC level " & $level & ")"
     echo &"  {label:<34} {hcOurs.len / data.len:9.4f} {hcLib.len / data.len:9.4f}"
   echo ""
 
+proc cpuName(): string =
+  ## The CPU model from the "model name" line of /proc/cpuinfo (x86 Linux;
+  ## many ARM kernels have no such line), or "unknown".
+  try:
+    for line in lines("/proc/cpuinfo"):
+      if line.startsWith("model name"):
+        let parts = line.split(':', 1)
+        if parts.len == 2:
+          return parts[1].strip
+  except IOError, OSError:
+    discard
+  "unknown"
+
+when defined(gcc) or defined(clang):
+  # From the compiler that actually ran, whatever --cc said (Apple's gcc is
+  # clang). gcc's __VERSION__ is only the version; clang's names clang.
+  {.
+    emit: """/*INCLUDESECTION*/
+#ifdef __clang__
+static const int benchIsClang = 1;
+#else
+static const int benchIsClang = 0;
+#endif
+"""
+  .}
+  var ccVersion {.importc: "__VERSION__", nodecl.}: cstring
+  var benchIsClang {.importc, nodecl.}: cint
+
+proc cCompiler(): string =
+  ## The C (or C++, with nim cpp) compiler and its version.
+  result = (when defined(cpp): "C++, " else: "C, ")
+  when defined(gcc) or defined(clang):
+    if benchIsClang == 0:
+      result.add "gcc "
+    result.add $ccVersion
+  elif defined(vcc):
+    result.add "vcc"
+  else:
+    result.add "unknown"
+
+const memoryManager =
+  when compileOption("mm", "orc"):
+    "orc"
+  elif compileOption("mm", "arc"):
+    "arc"
+  elif compileOption("mm", "atomicArc"):
+    "atomicArc"
+  elif compileOption("mm", "refc"):
+    "refc"
+  elif compileOption("mm", "markAndSweep"):
+    "markAndSweep"
+  elif compileOption("mm", "boehm"):
+    "boehm"
+  elif compileOption("mm", "go"):
+    "go"
+  elif compileOption("mm", "none"):
+    "none"
+  else:
+    "other"
+
 proc main() =
+  # The conditions of the measurement, so that results can be compared.
+  let v = LZ4_versionNumber()
+  echo &"Nim {NimVersion}, liblz4 {v div 10000}.{v div 100 mod 100}.{v mod 100}, ",
+    &"CPU {cpuName()}"
+  echo "Compiler: ", cCompiler()
+  echo "Build: ",
+    (when defined(danger): "-d:danger" else: "no -d:danger"),
+    ", opt ",
+    (
+      when compileOption("opt", "speed"): "speed"
+      elif compileOption("opt", "size"): "size"
+      else: "none"
+    ),
+    ", bound checks ",
+    (when compileOption("boundChecks"): "on" else: "off"),
+    ", range checks ",
+    (when compileOption("rangeChecks"): "on" else: "off"),
+    (when defined(lz4Safe): ", -d:lz4Safe" else: ""),
+    ", mm ",
+    memoryManager
+  echo ""
   if paramCount() > 0:
     for i in 1 .. paramCount():
       let path = paramStr(i)
