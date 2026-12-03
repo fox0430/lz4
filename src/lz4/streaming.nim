@@ -1,5 +1,6 @@
 ## Streaming frame compression and decompression, and the one-shot functions
-## built on them. `lz4` exports this module.
+## built on them. `lz4` exports this module, and this module exports
+## `lz4/types`.
 ##
 ## `FrameEncoder` produces the same bytes as `compressFrame` when `flush` is
 ## not called, except that `compressFrame` picks a smaller block size and
@@ -7,7 +8,8 @@
 ## accepts its input cut anywhere and keeps the last 64 KiB of a linked
 ## frame, so the caller may empty `output` between calls.
 
-import private/[common, frameimpl, xxhash32]
+import types, private/[common, frameimpl, xxhash32]
+export types
 
 type
   ErrorState = object
@@ -209,7 +211,7 @@ func prepared(d: FrameDict): ptr PreparedDict =
 proc initFrameDict*(dict: openArray[byte]): FrameDict =
   ## Prepares the dictionary `dict` (only its last 64 KiB can be referred
   ## to) for compressing many frames at any level: copied and indexed once,
-  ## for both compressors. It takes about 270 KiB. An empty `dict` is the
+  ## for both compressors. It takes about 350 KiB. An empty `dict` is the
   ## same as none.
   new(result.p)
   result.p[] = initPreparedDict(dict)
@@ -451,7 +453,8 @@ proc flush*(
 ) {.raises: [Lz4Error].} =
   ## Compresses the pending input as a block now, even if it is shorter than
   ## the block size. Writes nothing when no input is pending, not even the
-  ## header. Raises as `write` does.
+  ## header. Raises ekInvalidArgument for an encoder that was not made by
+  ## `initFrameEncoder` or whose frame is finished.
   ##
   ## In a linked frame with a dictionary at the fast levels, the blocks
   ## after a flush may differ from liblz4's.
@@ -494,7 +497,8 @@ proc initFrameDecoder*(maxOutputSize: int64): FrameDecoder {.raises: [Lz4Error].
   ## A streaming decoder for a sequence of frames (normal, skippable and
   ## legacy). `maxOutputSize` limits the total output of all `feed` calls
   ## (ekLimitExceeded) and bounds memory use on untrusted input; pass
-  ## high(int64) for no limit.
+  ## high(int64) for no limit. Raises ekInvalidArgument when
+  ## `maxOutputSize` is negative.
   ##
   ## Besides `output`, the decoder keeps 128 KiB of history for linked
   ## blocks and a buffer for a block that arrives in pieces.
@@ -998,9 +1002,9 @@ proc decompressFrame*(
   ##
   ## `maxOutputSize` limits the total output (ekLimitExceeded): pass what
   ## the caller expects, or high(int) for no limit. Raises ekMalformed for
-  ## invalid data, ekChecksum for a checksum mismatch, and ekUnsupported
-  ## when a frame with a dictionary id needs a dictionary that was not
-  ## given.
+  ## invalid data, ekChecksum for a checksum mismatch, ekUnsupported when a
+  ## frame with a dictionary id needs a dictionary that was not given, and
+  ## ekInvalidArgument when `maxOutputSize` is negative.
   var d = initFrameDecoder(maxOutputSize)
   d.decodeAll(src, result)
 

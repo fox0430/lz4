@@ -1,9 +1,10 @@
 ## Frame headers (`readFrameInfo`) and legacy frames. The frame encoder and
-## decoder and the one-shot frame procs are in `lz4/streaming`; `lz4` exports
-## this module.
+## decoder and the other one-shot frame procs are in `lz4/streaming`; `lz4`
+## exports this module, and this module exports `lz4/types`.
 
-import private/[common, frameimpl]
+import types, private/[common, frameimpl]
 import blocks
+export types
 
 func blockMaxSize*(info: FrameInfo): int =
   ## The size of the largest block of the frame in bytes: that of
@@ -24,8 +25,9 @@ proc readFrameInfo*(
 ): int {.raises: [Lz4Error].} =
   ## Reads the frame header at the start of `src` into `info` and returns
   ## its length, or returns 0 when `src` ends first; `MaxHeaderSize` bytes
-  ## are always enough. `info` is `FrameInfo()` when no header is read (on
-  ## a 0 result or an error).
+  ## are always enough. The fields of a header that `src` holds only in part
+  ## are checked already, so an invalid one raises even then. `info` is
+  ## `FrameInfo()` when no header is read (on a 0 result or an error).
   ##
   ## A skippable frame gives kind fkSkippable and its `skippableSize`
   ## (return value 8); its content is not skipped. A legacy frame gives kind
@@ -100,7 +102,9 @@ proc compressLegacyFrame*(
   ## size or end mark, and blocks are never stored uncompressed.
   ##
   ## `level` is read as `lz4 -l` reads it: negative levels use acceleration
-  ## `-level`, 0 to 2 the default fast compressor, 3 to 12 HC.
+  ## `-level` (at most 65537), 0 to 2 the default fast compressor, 3 to 12
+  ## HC. Raises ekLimitExceeded when `src` is too large for the result to fit
+  ## in one buffer (above high(int) div 2 bytes).
   legacyFrame(src, level, result)
 
 proc compressLegacy*(s: string, level = 0): string {.raises: [Lz4Error].} =

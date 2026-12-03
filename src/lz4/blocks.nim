@@ -1,8 +1,10 @@
 ## Raw LZ4 blocks: compression and decompression, with or without a
 ## dictionary. A block has no header, checksum or decompressed length; the
-## caller keeps the length. `lz4` exports this module.
+## caller keeps the length. `lz4` exports this module, and this module exports
+## `lz4/types`.
 
-import private/[common, hc, blockimpl]
+import types, private/[common, hc, blockimpl]
+export types
 
 type
   BlockCompressor* = object
@@ -78,9 +80,11 @@ proc decompressBlock*(
   ## length: the sequences are scanned first, then the result is allocated
   ## once.
   ##
-  ## Raises `Lz4Error` with `ekLimitExceeded` when the result would be
-  ## longer than `maxOutputSize`, `ekMalformed` when `src` is not a valid
-  ## block (whatever `maxOutputSize` is).
+  ## Raises `Lz4Error` with `ekInvalidArgument` when `maxOutputSize` is
+  ## negative (checked first). Otherwise it raises `ekLimitExceeded` when the
+  ## result would be longer than `maxOutputSize`, and `ekMalformed` when
+  ## `src` is not a valid block (whatever the non-negative `maxOutputSize`
+  ## is).
   decodeNew(src, [], maxOutputSize, result)
 
 proc decompressBlock*(s: string, maxOutputSize: int): string {.raises: [Lz4Error].} =
@@ -92,11 +96,11 @@ proc decompressBlockInto*(
     src: openArray[byte], dst: var openArray[byte]
 ): int {.raises: [Lz4Error].} =
   ## Decompresses one LZ4 block into `dst` and returns the number of bytes
-  ## written. Raises `ekOutputTooSmall` when the result does not fit; `dst`
-  ## may then have been partly written. Bytes after the result may be
+  ## written. Raises `ekOutputTooSmall` when the result does not fit. An
+  ## invalid block is `ekMalformed` whatever the size of `dst`. After either
+  ## error `dst` may have been partly written. Bytes after the result may be
   ## overwritten as well (the fast code paths copy whole chunks where there
-  ## is room, as liblz4 does). An invalid block is `ekMalformed` whatever
-  ## the size of `dst`.
+  ## is room, as liblz4 does).
   decodeInto(src, [], dst)
 
 proc decompressBlock*(
