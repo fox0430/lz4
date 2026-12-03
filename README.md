@@ -124,9 +124,16 @@ smaller as the level grows (13 and more are 12).
 
 ## Performance
 
+Speed relative to liblz4 1.10.0 (100 % is the same speed), measured with
+`nim c -r -d:danger bench/bench.nim <files>` on the files of the Silesia
+corpus, on an AMD Ryzen 9 7950X with gcc. The ranges span the files.
+`nimble bench` runs the same benchmark on built-in data instead. The
+benchmark links the system liblz4 (or the one `-d:clz4Link=...` names) and
+prints its version, the CPU, the compiler and the main build flags.
+
 | Operation                                                     | Speed     |
 | ------------------------------------------------------------- | --------- |
-| Block decompression                                           | 80-88 %   |
+| Block decompression                                           | -         |
 | Frame decompression into a buffer made beforehand             | 113-144 % |
 | Frame decompression with `decompressFrame` (grows its result) | 109-144 % |
 | Fast compression, one block                                   | 87-93 %   |
@@ -135,7 +142,9 @@ smaller as the level grows (13 and more are 12).
 
 Frame decompression uses the default options, checks the content
 checksum and is compared with `LZ4F_decompress` writing into a buffer
-made beforehand.
+made beforehand. Block decompression has not been measured on the
+Silesia corpus since the benchmark has both libraries decode the same
+blocks (before, each decoded the blocks it had made: 80-88 %).
 
 ## License
 
