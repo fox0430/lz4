@@ -23,12 +23,19 @@ proc randomLength(r: var Rng): int =
     r.below(700)
 
 proc randomBlock*(
-    r: var Rng, maxOut: int, prefix: openArray[byte] = []
+    r: var Rng, maxOut: int, prefix: openArray[byte] = [], followEndRules = false
 ): tuple[blk, data: seq[byte]] =
-  ## A valid block decoding to about `maxOut` bytes or fewer. Matches may
-  ## refer into `prefix` (a dictionary or the previous blocks); `data` is the
-  ## decoded block without the prefix.
+  ## A block that the decoders accept, decoding to up to `maxOut` bytes
+  ## plus one last sequence: the result can be about 1,400 bytes longer,
+  ## so callers use `data.len`. Unless `followEndRules`, it may break the
+  ## end rules of the format (at least 5 literals last, no match starting
+  ## in the last 12 bytes), which the decoders do not check but liblz4
+  ## does; with it, liblz4 accepts every block. Both draw the same random
+  ## numbers. Matches may refer into `prefix` (a dictionary or the previous
+  ## blocks); `data` is the decoded block without the prefix.
+  doAssert maxOut >= 0
   var all = @prefix
+  var lastMatchLen = 0
   let target = r.below(maxOut + 1)
   while all.len - prefix.len < target:
     var lits = randomBytes(randomLength(r), r.next())
@@ -44,7 +51,11 @@ proc randomBlock*(
     let matchLen = 4 + randomLength(r)
     result.blk.add seqBytes(lits, offset, matchLen)
     appendSequence(all, lits, offset, matchLen)
-  let last = randomBytes(r.below(20), r.next())
+    lastMatchLen = matchLen
+  var lastLen = r.below(20)
+  if followEndRules and lastMatchLen > 0:
+    lastLen = max(lastLen, max(5, 12 - lastMatchLen))
+  let last = randomBytes(lastLen, r.next())
   result.blk.add seqBytes(last, 0, 0, last = true)
   all.add last
   result.data = all[prefix.len .. ^1]
@@ -251,6 +262,9 @@ proc decodeStream*(
   ## cycle through `chunks` (all >= 1), and finishes it. With
   ## `clearOutput`, the decoder's output is moved away after every piece,
   ## as a caller writing it to a file would do.
+  doAssert chunks.len > 0, "no chunk sizes"
+  for c in chunks:
+    doAssert c >= 1, "chunk size " & $c & " would never advance"
   var d =
     if useDict:
       initFrameDecoder(dict, maxOutputSize)

@@ -18,11 +18,14 @@ suite "common":
     check s == @[0xEF'u8, 0xBE, 0xAD, 0xDE]
 
   test "raiseLz4 carries the kind":
+    var raised = false
     try:
       raiseLz4(ekChecksum, "bad")
     except Lz4Error as e:
+      raised = true
       check e.kind == ekChecksum
       check e.msg == "bad"
+    check raised
 
   test "object field defaults (Nim >= 2.0)":
     type O = object

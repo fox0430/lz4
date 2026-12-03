@@ -3,7 +3,13 @@
 import lz4, lz4/private/xxhash32
 
 proc seqBytes*(lits: openArray[byte], offset, matchLen: int, last = false): seq[byte] =
-  ## One sequence: literals, then (unless `last`) a match.
+  ## One sequence: literals, then (unless `last`) a match. `offset` must fit
+  ## in 16 bits (0, which is invalid, included) and `matchLen` be at least
+  ## 4, the shortest match the format can express: anything else would be
+  ## cut silently into another sequence.
+  if not last:
+    doAssert offset in 0 .. 65535, "offset " & $offset & " does not fit in 16 bits"
+    doAssert matchLen >= 4, "match length " & $matchLen & " is below 4"
   let litLen = lits.len
   var token = (if litLen >= 15: 15 else: litLen) shl 4
   var ext: seq[byte]
