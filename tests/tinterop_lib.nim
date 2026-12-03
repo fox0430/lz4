@@ -95,6 +95,16 @@ suite "differential against LZ4_decompress_safe":
             fail()
       check libOk > 1000
 
+  test "LZ4_decompress_safe takes every block that follows the end rules":
+    # Not version-specific: the end rules are part of the format. liblz4
+    # checks them against the end of the buffer, so the capacity is exact.
+    var r = initRng(22)
+    for i in 0 ..< 10_000:
+      let (blk, data) = randomBlock(r, 3000, followEndRules = true)
+      let (ok, d) = libDecompress(blk, data.len)
+      check ok
+      check d == data
+
 suite "compressBlock -> liblz4":
   test "LZ4_decompress_safe decodes our blocks":
     for (name, data) in standardInputs():
@@ -110,34 +120,35 @@ suite "compressBlock -> liblz4":
       check d == data
 
   test "compression ratio within 1 % of LZ4_compress_default":
-    # Whole inputs (the 32-bit table) and 64 KiB pieces (the 16-bit table),
-    # at accelerations 1 and 8. The outputs are not required to be
-    # identical; how many are is printed for information.
-    var inputs: seq[seq[byte]]
-    for f in corpusFiles(200):
-      inputs.add readBytes(f)
-    inputs.add textLike(1 shl 20)
-    inputs.add mixed(4 shl 20)
-    for level in [0, -7]:
-      var ours, lib, same, total = 0
-      for data in inputs:
-        var pieces = @[data]
-        var p = 0
-        while p < data.len:
-          pieces.add data[p ..< min(data.len, p + 65536)]
-          p += 65536
-        for piece in pieces:
-          let c = compressBlock(piece, level)
-          let l = libCompress(piece, accelerationOf(level))
-          ours += c.len
-          lib += l.len
-          inc total
-          if c == l:
-            inc same
-      echo "    level ",
-        level, ": ours ", ours, " bytes, liblz4 ", lib, " bytes; ", same, " of ", total,
-        " outputs identical"
-      check float(ours) <= float(lib) * 1.01
+    withExactVersion:
+      # Whole inputs (the 32-bit table) and 64 KiB pieces (the 16-bit table),
+      # at accelerations 1 and 8. The outputs are not required to be
+      # identical; how many are is printed for information.
+      var inputs: seq[seq[byte]]
+      for f in corpusFiles(200):
+        inputs.add readBytes(f)
+      inputs.add textLike(1 shl 20)
+      inputs.add mixed(4 shl 20)
+      for level in [0, -7]:
+        var ours, lib, same, total = 0
+        for data in inputs:
+          var pieces = @[data]
+          var p = 0
+          while p < data.len:
+            pieces.add data[p ..< min(data.len, p + 65536)]
+            p += 65536
+          for piece in pieces:
+            let c = compressBlock(piece, level)
+            let l = libCompress(piece, accelerationOf(level))
+            ours += c.len
+            lib += l.len
+            inc total
+            if c == l:
+              inc same
+        echo "    level ",
+          level, ": ours ", ours, " bytes, liblz4 ", lib, " bytes; ", same, " of ",
+          total, " outputs identical"
+        check float(ours) <= float(lib) * 1.01
 
 suite "frames and LZ4F_decompress":
   test "LZ4F_decompress decodes our frames (every option)":
@@ -298,6 +309,16 @@ suite "dictionaries and liblz4":
             checkpoint "liblz4 accepted, we raised " & $e.kind & ": " & e.msg
             fail()
 
+  test "LZ4_decompress_safe_usingDict takes every block that follows the end rules":
+    var r = initRng(133)
+    for i in 0 ..< 3000:
+      let dict = randomBytes(r.below(70_000), r.next())
+      let usable = dict[max(0, dict.len - 65536) .. ^1]
+      let (blk, data) = randomBlock(r, 2000, usable, followEndRules = true)
+      let (ok, d) = libDecompressDict(blk, dict, data.len)
+      check ok
+      check d == data
+
 suite "high compression and liblz4":
   test "LZ4_decompress_safe decodes our HC blocks; sizes within 1 % of LZ4_compress_HC":
     var inputs: seq[seq[byte]]
@@ -320,7 +341,10 @@ suite "high compression and liblz4":
       echo "    level ",
         level, ": ours ", ours, " bytes, liblz4 ", lib, " bytes; ", same, " of ",
         inputs.len, " outputs identical"
-      check float(ours) <= float(lib) * 1.01
+      # The sizes are compared with 1.10.0 only: later versions compress
+      # better at some levels (1.11 at level 2).
+      if versionOk:
+        check float(ours) <= float(lib) * 1.01
 
   test "dictionary blocks decode with LZ4_decompress_safe_usingDict":
     var r = initRng(161)

@@ -38,9 +38,10 @@ proc decodeInChunks(
   let res = decodeStream(
     stream, chunks, dict = dict, useDict = useDict, clearOutput = clearOutput
   )
-  if not res.ok:
-    checkpoint "decoding failed: " & $res.kind & ": " & res.msg
-  check res.ok
+  # doAssert, not check: a check outside a test block marks no test failed
+  # (it prints [OK] and only sets the exit code). The exception fails the
+  # test that called this proc.
+  doAssert res.ok, "decoding failed: " & $res.kind & ": " & res.msg
   res.data
 
 proc feedAll(d: var FrameDecoder, input: openArray[byte], output: var seq[byte]) =

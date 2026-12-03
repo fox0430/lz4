@@ -3,7 +3,19 @@
 import std/[streams, unittest]
 import lz4, lz4/streamio
 from lz4/private/common import readLE32
-import datagen, errorcheck
+import datagen, errorcheck, blockutil
+
+var flushes = 0
+
+proc countFlush(
+    s: Stream
+) {.nimcall, raises: [IOError, OSError], tags: [WriteIOEffect], gcsafe.} =
+  inc flushes
+
+proc countingStream(): StringStream =
+  ## A string stream that counts the calls to `flush` in `flushes`.
+  result = newStringStream()
+  result.flushImpl = countFlush
 
 suite "std/streams adapters":
   test "round trip through string streams":
@@ -118,3 +130,72 @@ suite "std/streams adapters":
       compressStream(
         newStringStream("x"), newStringStream(), FrameOptions(writeContentSize: true)
       )
+
+  test "compressStream writes one frame, as FrameEncoder does":
+    # FrameEncoder makes the same bytes however its input is cut, so the
+    # result does not depend on bufferSize.
+    for data in [newSeq[byte](), textLike(100, 217), mixed(500_000, 218)]:
+      for opts in [
+        FrameOptions(),
+        FrameOptions(blockIndependent: false, blockChecksum: true, level: 9),
+      ]:
+        let want = toString(encodeFrame(data, opts))
+        for bufferSize in [1, 4096, 1 shl 20]:
+          if bufferSize == 1 and data.len > 1000:
+            continue
+          let packed = newStringStream()
+          compressStream(
+            newStringStream(toString(data)), packed, opts, bufferSize = bufferSize
+          )
+          check packed.data == want
+
+  test "decompressStream reads every frame of the input":
+    let a = textLike(3000, 219)
+    let b = mixed(200_000, 220)
+    var stream = compressFrame(a)
+    stream.add le32(0x184D2A50'u32)
+    stream.add le32(3)
+    stream.add [7'u8, 7, 7]
+    stream.add compressFrame(b, FrameOptions(blockIndependent: false))
+    stream.add compressLegacyFrame(a)
+    let want = toString(a & b & a)
+    for bufferSize in [1, 777, 1 shl 20]:
+      let output = newStringStream()
+      decompressStream(
+        newStringStream(toString(stream)), output, high(int64), bufferSize
+      )
+      check output.data == want
+
+  test "output is flushed once on success, not on an error":
+    let data = mixed(300_000, 221)
+    let packed = countingStream()
+    flushes = 0
+    compressStream(newStringStream(toString(data)), packed)
+    check flushes == 1
+    let output = countingStream()
+    flushes = 0
+    decompressStream(newStringStream(packed.data), output, high(int64))
+    check flushes == 1
+    check output.data == toString(data)
+
+    flushes = 0
+    expectKind ekInvalidArgument:
+      compressStream(
+        newStringStream(toString(data)),
+        countingStream(),
+        FrameOptions(writeContentSize: true),
+        100,
+      )
+    check flushes == 0
+    flushes = 0
+    expectKind ekMalformed:
+      decompressStream(
+        newStringStream(packed.data[0 ..< packed.data.len - 10]),
+        countingStream(),
+        high(int64),
+      )
+    check flushes == 0
+    flushes = 0
+    expectKind ekLimitExceeded:
+      decompressStream(newStringStream(packed.data), countingStream(), 1000)
+    check flushes == 0

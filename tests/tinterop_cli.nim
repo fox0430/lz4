@@ -144,18 +144,19 @@ suite "compressFrame -> lz4 CLI":
       check d == small
 
   test "frame sizes within 1 % of the CLI at level 1":
-    # More than one block for every block size, so that the CLI keeps the
-    # block size and -BD.
-    for (args, opts) in [
-      ("-1 -B4", FrameOptions()),
-      ("-1 -B4 -BD", FrameOptions(blockIndependent: false)),
-      ("-1 -B7", FrameOptions(blockSize: bs4MiB)),
-      ("-1 -B7 -BD", FrameOptions(blockSize: bs4MiB, blockIndependent: false)),
-    ]:
-      let theirs = cliCompress(big, args).len
-      let ours = compressFrame(big, opts).len
-      echo "    ", args, ": ours ", ours, " bytes, lz4 CLI ", theirs, " bytes"
-      check float(ours) <= float(theirs) * 1.01
+    withExactVersion:
+      # More than one block for every block size, so that the CLI keeps the
+      # block size and -BD.
+      for (args, opts) in [
+        ("-1 -B4", FrameOptions()),
+        ("-1 -B4 -BD", FrameOptions(blockIndependent: false)),
+        ("-1 -B7", FrameOptions(blockSize: bs4MiB)),
+        ("-1 -B7 -BD", FrameOptions(blockSize: bs4MiB, blockIndependent: false)),
+      ]:
+        let theirs = cliCompress(big, args).len
+        let ours = compressFrame(big, opts).len
+        echo "    ", args, ": ours ", ours, " bytes, lz4 CLI ", theirs, " bytes"
+        check float(ours) <= float(theirs) * 1.01
 
   test "empty input and the standard inputs":
     for (name, data) in standardInputs():
@@ -167,9 +168,10 @@ proc decodeStreaming(
     stream: openArray[byte], dict: seq[byte] = @[], useDict = false, chunk = 9999
 ): seq[byte] =
   let res = decodeStream(stream, [chunk], dict = dict, useDict = useDict)
-  if not res.ok:
-    checkpoint "decoding failed: " & $res.kind & ": " & res.msg
-  check res.ok
+  # doAssert, not check: a check outside a test block marks no test failed
+  # (it prints [OK] and only sets the exit code). The exception fails the
+  # test that called this proc.
+  doAssert res.ok, "decoding failed: " & $res.kind & ": " & res.msg
   res.data
 
 suite "lz4 CLI, M4 options":
@@ -318,7 +320,9 @@ suite "lz4 CLI, high compression and dictionaries":
         let theirs = cliCompress(big, args & extra).len
         echo "    ",
           args, extra, ": ours ", ours.len, " bytes, lz4 CLI ", theirs, " bytes"
-        check float(ours.len) <= float(theirs) * 1.01
+        # Compared with 1.10.0 only (see withExactVersion).
+        if versionOk:
+          check float(ours.len) <= float(theirs) * 1.01
 
   test "our dictionary frames decode with lz4 -d -D":
     for level in [0, 2, 9]:
@@ -383,9 +387,11 @@ suite "lz4 CLI, legacy frame compression":
       let (ok, d) = cliDecompress(ours)
       check ok
       check d == data
-      let theirs = cliCompress(data, args)
-      if ours != theirs:
-        checkpoint args & ": ours " & $ours.len & " bytes, lz4 CLI " & $theirs.len
-      check ours == theirs
+      # The bytes are compared with 1.10.0 only (see withExactVersion).
+      if versionOk:
+        let theirs = cliCompress(data, args)
+        if ours != theirs:
+          checkpoint args & ": ours " & $ours.len & " bytes, lz4 CLI " & $theirs.len
+        check ours == theirs
 
 removeDir(tmp)
