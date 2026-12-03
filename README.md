@@ -101,7 +101,9 @@ where the limit is an int64) for no limit.
 
 The API raises `Lz4Error`, whose `kind` tells what went wrong (see
 `Lz4ErrorKind`); the `lz4/streamio` adapters also pass on `IOError` and
-`OSError`.
+`OSError`. The adapters take a `readData` result of 0 from the input
+stream as the end of the input and raise `IOError` on a negative one; a
+result above the requested length fails a `doAssert`.
 
 ## What is supported
 

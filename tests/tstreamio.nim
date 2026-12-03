@@ -1,11 +1,18 @@
 ## The std/streams adapters.
 
-import std/[streams, unittest]
+import std/[streams, strutils, unittest]
 import lz4, lz4/streamio
 from lz4/private/common import readLE32
 import datagen, errorcheck, blockutil
 
-var flushes = 0
+var
+  flushes = 0
+  readCalls = 0
+  readGoodCalls = 1
+  readReturnsTooMuch = false
+  readSourceAddr: pointer
+  readSourceLen: int
+  readPos = 0
 
 proc countFlush(
     s: Stream
@@ -16,6 +23,41 @@ proc countingStream(): StringStream =
   ## A string stream that counts the calls to `flush` in `flushes`.
   result = newStringStream()
   result.flushImpl = countFlush
+
+proc fakeRead(
+    s: Stream, buffer: pointer, bufLen: int
+): int {.nimcall, raises: [IOError, OSError], tags: [ReadIOEffect], gcsafe.} =
+  ## Returns the next bytes from `readSourceAddr` on the first
+  ## `readGoodCalls` reads (counted in `readCalls`) and -1 on the next ones.
+  ## With `readReturnsTooMuch`, reports one byte more than the buffer
+  ## instead.
+  inc readCalls
+  if readReturnsTooMuch:
+    return bufLen + 1
+  if readCalls > readGoodCalls:
+    return -1
+  let n = min(bufLen, readSourceLen - readPos)
+  if n > 0:
+    copyMem(buffer, cast[ptr UncheckedArray[byte]](readSourceAddr)[readPos].addr, n)
+    readPos += n
+  return n
+
+proc startFakeRead(source: openArray[byte], goodCalls = 1) =
+  ## Makes `fakeRead` return `source` over its first `goodCalls` reads.
+  readCalls = 0
+  readGoodCalls = goodCalls
+  readPos = 0
+  readSourceAddr =
+    if source.len > 0:
+      source[0].addr
+    else:
+      nil
+  readSourceLen = source.len
+
+proc resetFakeRead() =
+  startFakeRead([])
+  readGoodCalls = 1
+  readReturnsTooMuch = false
 
 suite "std/streams adapters":
   test "round trip through string streams":
@@ -165,6 +207,72 @@ suite "std/streams adapters":
         newStringStream(toString(stream)), output, high(int64), bufferSize
       )
       check output.data == want
+
+  test "an input stream that fails raises IOError":
+    # A negative readData result is not the end of the input.
+    let data = mixed(100_000, 222)
+    let frame = compressFrame(data)
+    let big = mixed(500_000, 223)
+    let bigFrame = compressFrame(big)
+    try:
+      # The first read succeeds: an incomplete frame is left.
+      startFakeRead(data)
+      let packed = newStringStream()
+      expect IOError:
+        compressStream(Stream(readDataImpl: fakeRead), packed)
+      check packed.data.len >= 4
+      check readLE32(packed.data.toOpenArrayByte(0, 3), 0) == 0x184D2204'u32
+      expectKind ekMalformed:
+        decompressStream(newStringStream(packed.data), newStringStream(), high(int64))
+
+      # The first read fails: nothing is written.
+      startFakeRead(data, goodCalls = 0)
+      let empty = newStringStream()
+      expect IOError:
+        compressStream(Stream(readDataImpl: fakeRead), empty)
+      check readCalls == 1
+      check empty.data == ""
+
+      # The content decoded before the failing read is in the output: the
+      # whole frame, or the blocks before a read that fails mid-frame. That
+      # read comes after the end of the first block, before the last one.
+      var info: FrameInfo
+      let header = readFrameInfo(bigFrame, info)
+      let firstBlockEnd =
+        header + 4 + int(readLE32(bigFrame, header) and 0x7FFF_FFFF'u32)
+      let midCalls = firstBlockEnd div 1000 + 1
+      doAssert midCalls * 1000 < bigFrame.len - 4
+      for (source, want, bufferSize, goodCalls, whole) in [
+        (frame, data, frame.len, 1, true), (bigFrame, big, 1000, midCalls, false)
+      ]:
+        startFakeRead(source, goodCalls)
+        let output = newStringStream()
+        expect IOError:
+          decompressStream(
+            Stream(readDataImpl: fakeRead), output, high(int64), bufferSize
+          )
+        if whole:
+          check output.data == toString(want)
+        else:
+          check output.data.len > 0
+          check output.data.len < want.len
+          check toString(want).startsWith(output.data)
+    finally:
+      resetFakeRead()
+
+  when not compileOption("panics"):
+    test "an input stream that overfills the buffer fails a doAssert":
+      # The stream may already have written past the buffer: a Defect.
+      readReturnsTooMuch = true
+      try:
+        expect AssertionDefect:
+          compressStream(Stream(readDataImpl: fakeRead), newStringStream())
+        expect AssertionDefect:
+          decompressStream(
+            Stream(readDataImpl: fakeRead), newStringStream(), high(int64)
+          )
+      finally:
+        resetFakeRead()
 
   test "output is flushed once on success, not on an error":
     let data = mixed(300_000, 221)
