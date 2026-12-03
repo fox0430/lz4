@@ -1,5 +1,7 @@
 ## The types of the API that are not tied to one module: the error, the
-## frame options and the frame header. `lz4` exports this module.
+## frame options and the frame header. Every public module (`lz4`,
+## `lz4/blocks`, `lz4/frames`, `lz4/streaming`, `lz4/streamio`) exports
+## this module.
 
 type
   Lz4ErrorKind* = enum
@@ -34,7 +36,9 @@ type
     blockSize*: BlockSizeId = bs64KiB
       ## the largest block; `compressFrame` picks a smaller one for an input
       ## that fits in it
-    blockIndependent*: bool = true ## false: blocks may refer to the previous 64 KiB
+    blockIndependent*: bool = true
+      ## false: blocks may refer to the previous 64 KiB; `compressFrame`
+      ## makes them independent anyway for an input that fits in one block
     blockChecksum*: bool = false
     contentChecksum*: bool = true
     writeContentSize*: bool = false

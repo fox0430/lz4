@@ -2,14 +2,16 @@
 ## `compressStream(input, output, opts)` and
 ## `decompressStream(input, output, maxOutputSize)`, with overloads that
 ## take a dictionary. Import `lz4/streamio` explicitly; `lz4` does not
-## import std/streams.
+## import std/streams. This module exports `lz4/types`.
 ##
 ## Besides `Lz4Error`, the procs pass on the `IOError` and `OSError` of the
-## streams.
+## streams (except as `decompressStream` says). `bufferSize` is the size of
+## each read from `input`; it must be positive (ekInvalidArgument).
 
 import std/streams
-import private/common
+import types, private/common
 import streaming
+export types
 
 proc readBuffer(bufferSize: int): seq[byte] {.raises: [Lz4Error].} =
   ## The buffer `input` is read into (every read overwrites it).
@@ -45,8 +47,10 @@ proc compressStream*(
   ## be the length of what `input` holds (see `initFrameEncoder`).
   ##
   ## On an error, `output` keeps what was written before it (it is not
-  ## flushed): the start of a frame without its end. With ekInvalidArgument,
-  ## that is a content size mismatch found while reading.
+  ## flushed): the start of a frame without its end. An ekInvalidArgument
+  ## raised after writing starts is a content size mismatch found while
+  ## reading; invalid `opts` or `contentSize`, and `bufferSize <= 0`, raise
+  ## it before anything is written.
   var e = initFrameEncoder(opts, contentSize)
   pump(e, input, output, bufferSize)
 
