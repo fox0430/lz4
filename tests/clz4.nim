@@ -1,8 +1,9 @@
 ## Test-only liblz4 bindings, used to cross-check this implementation.
 ##
 ## The library never imports this module. Among the tests only
-## tinterop_lib.nim imports it, so the other tests do not link against
-## liblz4 and can run where it is not installed. The link flags come from
+## tinterop_lib.nim imports it (also through libdiff.nim, the checks it
+## shares with the lf_diff_* fuzz targets), so the other tests do not link
+## against liblz4 and can run where it is not installed. The link flags come from
 ## `-d:clz4Link=...` (default `-llz4`); CI passes the path of a static
 ## liblz4.a built from lz4 1.10.0.
 
@@ -73,6 +74,10 @@ proc LZ4F_isError*(code: csize_t): cuint
 proc LZ4F_getErrorName*(code: csize_t): cstring
 proc LZ4F_createDecompressionContext*(dctx: var LZ4FDctx, version: cuint): csize_t
 proc LZ4F_freeDecompressionContext*(dctx: LZ4FDctx): csize_t
+proc LZ4F_getFrameInfo*(
+  dctx: LZ4FDctx, info: var LZ4FFrameInfo, src: pointer, srcSize: var csize_t
+): csize_t
+
 proc LZ4F_decompress*(
   dctx: LZ4FDctx,
   dst: pointer,
@@ -273,6 +278,31 @@ proc libDecompressFrame*(
       # No progress although there is room for output: the input ended
       # inside the frame.
       return (false, inPos, @[])
+
+type LibHeader* = enum
+  lhOk ## a whole header (or the magic number of a skippable frame)
+  lhIncomplete ## the input ends first (ERROR_frameHeader_incomplete)
+  lhError ## any other error
+
+proc libFrameInfo*(
+    src: openArray[byte]
+): tuple[status: LibHeader, info: LZ4FFrameInfo, len: int, error: string] =
+  ## LZ4F_getFrameInfo on `src` with a new context. `len` is the number of
+  ## bytes it consumed: the header length, or 4 for a skippable frame (whose
+  ## size it does not read). `error` is the error name.
+  var dctx: LZ4FDctx
+  doAssert LZ4F_isError(LZ4F_createDecompressionContext(dctx, LZ4F_VERSION)) == 0
+  defer:
+    discard LZ4F_freeDecompressionContext(dctx)
+  var size = csize_t(src.len)
+  let r = LZ4F_getFrameInfo(dctx, result.info, dataPtr(src), size)
+  result.len = int(size)
+  if LZ4F_isError(r) != 0:
+    result.error = $LZ4F_getErrorName(r)
+    result.status =
+      if result.error == "ERROR_frameHeader_incomplete": lhIncomplete else: lhError
+  else:
+    result.status = lhOk
 
 proc libDecompressFrameInto*(src: openArray[byte], dst: var openArray[byte]): int =
   ## Decodes the first frame of `src` with LZ4F_decompress into `dst`, a

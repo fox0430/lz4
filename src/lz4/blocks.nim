@@ -85,6 +85,12 @@ proc decompressBlock*(
   ## result would be longer than `maxOutputSize`, and `ekMalformed` when
   ## `src` is not a valid block (whatever the non-negative `maxOutputSize`
   ## is).
+  ##
+  ## A valid block ends with a sequence of literals only, and its matches
+  ## refer to decoded bytes at an offset of 1 or more. End rules 2 and 3 of
+  ## the format (the last 5 bytes are literals, the last match starts 12
+  ## bytes or more before the end) bind encoders and are not checked: a
+  ## block that breaks them is decoded, where liblz4 may reject it.
   decodeNew(src, [], maxOutputSize, result)
 
 proc decompressBlock*(s: string, maxOutputSize: int): string {.raises: [Lz4Error].} =
@@ -100,7 +106,8 @@ proc decompressBlockInto*(
   ## invalid block is `ekMalformed` whatever the size of `dst`. After either
   ## error `dst` may have been partly written. Bytes after the result may be
   ## overwritten as well (the fast code paths copy whole chunks where there
-  ## is room, as liblz4 does).
+  ## is room, as liblz4 does). Valid blocks are those of
+  ## `decompressBlock(src, dst.len)`.
   decodeInto(src, [], dst)
 
 proc decompressBlock*(

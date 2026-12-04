@@ -10,17 +10,9 @@
 
 import lz4
 import fuzzutil
+import lfutil
 
-proc NimMain() {.importc.}
-
-proc LLVMFuzzerInitialize(
-    argc: ptr cint, argv: ptr ptr cstring
-): cint {.exportc, cdecl.} =
-  NimMain()
-
-proc LLVMFuzzerTestOneInput(
-    data: ptr UncheckedArray[byte], len: csize_t
-): cint {.exportc, cdecl.} =
+fuzzTarget:
   const headerLen = 12
   let n = int(len)
   if n < headerLen:

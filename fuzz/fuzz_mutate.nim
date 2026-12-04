@@ -61,15 +61,20 @@ proc compressSome(c: var BlockCompressor, r: var Rng) =
 
 proc frameSome(r: var Rng) =
   ## A random stream of frames: decoded as is (must round trip), then
-  ## mutated, truncated and decoded with a random limit.
+  ## mutated, truncated and decoded with a random limit; the first header
+  ## of each is read with readFrameInfo.
   let (stream, content) = randomStream(r, 150_000)
   doAssert decompressFrame(exactCopy(stream), high(int)) == content
+  checkFrameInfo(stream)
   for _ in 0 ..< 4:
-    checkFrameDecode(mutate(r, stream), r.below(content.len + 100))
+    let m = mutate(r, stream)
+    checkFrameDecode(m, r.below(content.len + 100))
+    checkFrameInfo(m)
 
 proc streamSome(r: var Rng, e: var FrameEncoder) =
   ## Streaming against one-shot: the same verdict, output and error kind for
-  ## random (and mutated) streams fed in random pieces, and an encoder fed
+  ## random (and mutated) streams fed in random pieces (to a FrameDecoder,
+  ## and sometimes to decompressStream), and an encoder fed
   ## in random pieces that matches compressFrame. `e` goes from one call to
   ## the next (reset), with the tables of the frames before.
   let (stream, content) = randomStream(r, 100_000)
@@ -81,14 +86,15 @@ proc streamSome(r: var Rng, e: var FrameEncoder) =
   var chunks: seq[int]
   for _ in 0 .. r.below(4):
     chunks.add 1 + r.below([3, 50, 5000, 100_000][r.below(4)])
-  checkStreamMatchesOneShot(
-    m,
-    chunks,
+  let limit =
     if r.below(2) == 0:
       high(int)
     else:
-      r.below(content.len + 100),
-  )
+      r.below(content.len + 100)
+  checkStreamMatchesOneShot(m, chunks, limit)
+  # Not drawn from `r`, so that the inputs a seed gives stay the same.
+  if m.len mod 4 == 0:
+    checkStreamioMatchesOneShot(m, chunks[0], limit)
   var opts = randomFrameOptions(r)
   if r.below(4) == 0:
     opts.level = [2, 9, 12][r.below(3)]

@@ -1,8 +1,8 @@
 ## Random valid blocks and input mutations, shared by the tests that fuzz
 ## the decoders and by the harnesses in fuzz/.
 
-import std/[importutils, sequtils]
-import lz4, lz4/private/[blockimpl, common, hc]
+import std/[importutils, sequtils, streams]
+import lz4, lz4/streamio, lz4/private/[blockimpl, common, hc]
 import datagen, blockutil
 
 export blockutil.le32
@@ -293,18 +293,27 @@ proc decodeStream*(
   result.data.add output
 
 proc checkStreamMatchesOneShot*(
-    input: openArray[byte], chunks: openArray[int], maxOutputSize: int
+    input: openArray[byte],
+    chunks: openArray[int],
+    maxOutputSize: int,
+    dict: seq[byte] = @[],
+    useDict = false,
 ) =
   ## The streaming decoder must accept exactly what decompressFrame accepts,
-  ## with the same output and the same error kind.
+  ## with the same output and the same error kind (both with `dict` when
+  ## `useDict`).
   let src = exactCopy(input)
   var oneShot: seq[byte]
   var err: ref Lz4Error
   try:
-    oneShot = decompressFrame(src, maxOutputSize)
+    oneShot =
+      if useDict:
+        decompressFrame(src, dict, maxOutputSize)
+      else:
+        decompressFrame(src, maxOutputSize)
   except Lz4Error as e:
     err = e
-  let s = decodeStream(src, chunks, maxOutputSize)
+  let s = decodeStream(src, chunks, maxOutputSize, dict, useDict)
   if err == nil:
     doAssert s.ok, "only the streaming decoder failed: " & s.msg
     doAssert s.data == oneShot, "the decoders disagree on the output"
@@ -313,6 +322,110 @@ proc checkStreamMatchesOneShot*(
     doAssert s.kind == err.kind,
       "error kinds differ: " & $err.kind & " (" & err.msg & ") / " & $s.kind & " (" &
         s.msg & ")"
+
+proc checkFrameInfo*(input: openArray[byte]) =
+  ## readFrameInfo on every prefix of `input` up to one byte past the
+  ## longest header, and on the whole: 0 while the header is incomplete,
+  ## then either the same length and info, or errors of the same kind
+  ## (`info` is FrameInfo() on 0 and on an error). The decoders must agree:
+  ## an error on the whole input is the error kind of decompressFrame, and
+  ## the header of a normal frame is what FrameDecoder.frameInfo reports
+  ## once it has read it.
+  var first = -1
+  var firstInfo: FrameInfo
+  var errKind: Lz4ErrorKind
+  var raised = false
+  for k in 0 .. input.len:
+    if k > MaxHeaderSize + 1 and k < input.len:
+      continue
+    let s = exactCopy(input.toOpenArray(0, k - 1))
+    var info = FrameInfo(kind: fkLegacy, dictId: 1)
+    try:
+      let n = readFrameInfo(s, info)
+      doAssert not raised, "readFrameInfo raised on a shorter input"
+      doAssert n >= 0 and n <= k and n <= MaxHeaderSize
+      if n == 0:
+        doAssert first < 0, "readFrameInfo read a header from fewer bytes"
+        doAssert info == FrameInfo(), "info is set without a header"
+      elif first < 0:
+        first = n
+        firstInfo = info
+      else:
+        doAssert n == first and info == firstInfo, "another header from more bytes"
+    except Lz4Error as e:
+      doAssert first < 0, "readFrameInfo read the header from fewer bytes"
+      doAssert not raised or e.kind == errKind, "another error from more bytes"
+      doAssert info == FrameInfo(), "info is set after an error"
+      raised = true
+      errKind = e.kind
+  if raised:
+    var decoded = false
+    try:
+      discard decompressFrame(exactCopy(input), high(int))
+      decoded = true
+    except Lz4Error as e:
+      doAssert e.kind == errKind,
+        "decompressFrame raised " & $e.kind & ", readFrameInfo " & $errKind
+    doAssert not decoded, "decompressFrame accepted a header readFrameInfo rejects"
+  elif first > 0 and firstInfo.kind == fkNormal:
+    # A content size above high(int64) is above any maxOutputSize.
+    let tooLong =
+      firstInfo.hasContentSize and firstInfo.contentSize > uint64(high(int64))
+    var d = initFrameDecoder(high(int64))
+    var output: seq[byte]
+    var p = 0
+    var info: FrameInfo
+    try:
+      while p < first:
+        doAssert not d.frameInfo(info), "frameInfo before the end of the header"
+        p += d.feed(input.toOpenArray(p, first - 1), output)
+      doAssert not tooLong, "FrameDecoder took a content size above its limit"
+    except Lz4Error as e:
+      doAssert tooLong and e.kind == ekLimitExceeded,
+        "FrameDecoder rejected a header readFrameInfo reads: " & e.msg
+      return
+    doAssert p == first and d.frameInfo(info) and info == firstInfo,
+      "FrameDecoder read another header"
+
+proc checkStreamioMatchesOneShot*(
+    input: openArray[byte], bufferSize: int, maxOutputSize: int
+) =
+  ## decompressStream, reading `input` from a StringStream `bufferSize`
+  ## bytes at a time, must accept what decompressFrame accepts, with the
+  ## same output and error kind. On an error it must have written the
+  ## blocks a FrameDecoder completes before the error, whatever
+  ## `bufferSize` is.
+  let src = exactCopy(input)
+  var oneShot: seq[byte]
+  var err: ref Lz4Error
+  try:
+    oneShot = decompressFrame(src, maxOutputSize)
+  except Lz4Error as e:
+    err = e
+  var str = newString(src.len)
+  if src.len > 0:
+    copyMem(str[0].addr, src[0].unsafeAddr, src.len)
+  let inS = newStringStream(str)
+  let outS = newStringStream()
+  var serr: ref Lz4Error
+  try:
+    decompressStream(inS, outS, int64(maxOutputSize), bufferSize)
+  except Lz4Error as e:
+    serr = e
+  except IOError, OSError:
+    doAssert false, "a StringStream failed: " & getCurrentExceptionMsg()
+  let written = outS.data.toOpenArrayByte(0, outS.data.high).toSeq
+  if err == nil:
+    doAssert serr == nil, "only decompressStream failed: " & serr.msg
+    doAssert written == oneShot, "decompressStream wrote another output"
+  else:
+    doAssert serr != nil, "only decompressFrame failed: " & err.msg
+    doAssert serr.kind == err.kind,
+      "error kinds differ: " & $err.kind & " (" & err.msg & ") / " & $serr.kind & " (" &
+        serr.msg & ")"
+    let s = decodeStream(src, [max(1, src.len)], maxOutputSize)
+    doAssert not s.ok and written == s.data,
+      "decompressStream wrote another part than FrameDecoder before the error"
 
 proc fill(buf: var openArray[byte], seed: uint64) =
   ## Pseudo-random contents, so that a decoder reading bytes it has not

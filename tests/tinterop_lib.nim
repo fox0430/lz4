@@ -1,8 +1,8 @@
 ## Cross-checks against liblz4 (through tests/clz4.nim).
 
-import std/[os, strutils, unittest]
+import std/[os, sequtils, unittest]
 import lz4, lz4/private/blockimpl
-import blockutil, clz4, datagen, fuzzutil
+import blockutil, clz4, datagen, fuzzutil, libdiff
 
 const expectedVersion = 11000 # 1.10.0
 
@@ -57,43 +57,57 @@ suite "liblz4 compressed blocks -> decompressBlock":
         check decompressBlock(c, data.len) == data
 
 suite "differential against LZ4_decompress_safe":
-  test "random and mutated blocks: liblz4 success implies ours":
-    withExactVersion:
-      # One direction only: when liblz4 decodes a block into a buffer of a
-      # given capacity, so must we, with the same result.
-      # Offset 0, which liblz4 accepts and we reject, is the one exception.
-      var r = initRng(21)
-      var libOk, bothOk = 0
-      for i in 0 ..< 30_000:
-        let (blk, data) = randomBlock(r, 3000)
-        let m =
-          if i mod 4 == 0:
-            blk
-          else:
-            mutate(r, blk)
-        let cap =
-          case r.below(3)
-          of 0:
-            data.len
-          of 1:
-            r.below(data.len + 1)
-          else:
-            data.len + r.below(100)
-        let (ok, expected) = libDecompress(m, cap)
-        if not ok:
-          continue
-        inc libOk
-        var dst = newSeq[byte](cap)
-        try:
-          let n = decompressBlockInto(m, dst)
-          check n == expected.len
-          check dst[0 ..< n] == expected
-          inc bothOk
-        except Lz4Error as e:
-          if "offset 0" notin e.msg:
-            checkpoint "liblz4 accepted, we raised " & $e.kind & ": " & e.msg
-            fail()
-      check libOk > 1000
+  test "random and mutated blocks: both accept the same blocks":
+    # Both directions (see tests/libdiff.nim). Not gated on the version:
+    # with another one only the end rules are checked.
+    var r = initRng(21)
+    var seen: array[Agreement, int]
+    for i in 0 ..< 30_000:
+      let (blk, data) = randomBlock(r, 3000)
+      let m =
+        if i mod 4 == 0:
+          blk
+        else:
+          mutate(r, blk)
+      let cap =
+        case r.below(3)
+        of 0:
+          data.len
+        of 1:
+          r.below(data.len + 1)
+        else:
+          data.len + r.below(100)
+      inc seen[checkBlockAgainstLib(m, cap)]
+    checkpoint $seen
+    check seen[agBoth] > 1000
+    # How many blocks liblz4 rejects for an end rule depends on its version.
+    if versionOk:
+      check seen[agOnlyOurs] > 1000
+    check seen[agBothReject] > 1000
+
+  test "the end rules liblz4 checks":
+    # 1 literal and a match of 23, then a last sequence of 1 literal: we
+    # decode it, liblz4 rejects it. The match ends 1 byte before the end
+    # of the output (rule 2: the last 5 bytes are literals), and the input
+    # ends right after it.
+    let first = seqBytes([byte('A')], 1, 23)
+    let blk = first & seqBytes([byte('Z')], 0, 0, last = true)
+    check decompressBlock(blk, 25) == repeat(byte('A'), 24) & @[byte('Z')]
+    for cap in [25, 1000]:
+      check breaksEndRules(blk, cap)
+      # Whether liblz4 checks this rule here depends on its version.
+      if versionOk:
+        check checkBlockAgainstLib(blk, cap) == agOnlyOurs
+      else:
+        checkBlockAgainstLib(blk, cap)
+    # With 5 last literals it keeps the rules, and liblz4 decodes it
+    # whenever it fits: with room for 28 bytes the match would end less
+    # than 5 bytes before the end of the buffer, but it does not fit.
+    let good = first & seqBytes(repeat(byte('Z'), 5), 0, 0, last = true)
+    for cap in [29, 1000]:
+      check not breaksEndRules(good, cap)
+      check checkBlockAgainstLib(good, cap) == agBoth
+    check checkBlockAgainstLib(good, 28) == agBothReject
 
   test "LZ4_decompress_safe takes every block that follows the end rules":
     # Not version-specific: the end rules are part of the format. liblz4
@@ -160,28 +174,36 @@ suite "frames and LZ4F_decompress":
         check consumed == f.len
         check d == data
 
-  test "random and mutated frames: LZ4F success implies ours":
-    withExactVersion:
-      var r = initRng(62)
-      var libOk = 0
-      for i in 0 ..< 3000:
-        let (stream, content) = randomStream(r, 20_000)
-        let m =
-          if i mod 4 == 0:
-            stream
-          else:
-            mutate(r, stream)
-        let (ok, consumed, expected) = libDecompressFrame(m)
-        if not ok:
-          continue
-        inc libOk
-        try:
-          check decompressFrame(m.toOpenArray(0, consumed - 1), high(int)) == expected
-        except Lz4Error as e:
-          if "offset 0" notin e.msg:
-            checkpoint "LZ4F accepted, we raised " & $e.kind & ": " & e.msg
-            fail()
-      check libOk > 500
+  test "random and mutated frames: both accept the same frames":
+    # As for blocks (see tests/libdiff.nim), on the first frame of each
+    # stream; LZ4F also rejects legacy frames.
+    var r = initRng(62)
+    var seen: array[Agreement, int]
+    for i in 0 ..< 3000:
+      let (stream, content) = randomStream(r, 20_000)
+      let m =
+        if i mod 4 == 0:
+          stream
+        else:
+          mutate(r, stream)
+      inc seen[checkFrameAgainstLib(m)]
+    checkpoint $seen
+    check seen[agBoth] > 500
+    # How many blocks liblz4 rejects for an end rule depends on its version.
+    if versionOk:
+      check seen[agOnlyOurs] > 50
+    check seen[agBothReject] > 500
+
+  test "readFrameInfo and LZ4F_getFrameInfo":
+    var r = initRng(63)
+    for i in 0 ..< 3000:
+      let (stream, content) = randomStream(r, 2000)
+      checkFrameInfoAgainstLib(
+        if i mod 4 == 0:
+          stream
+        else:
+          mutate(r, stream)
+      )
 
 suite "FrameEncoder and LZ4F's compression":
   test "the frames of LZ4F_compressUpdate and LZ4F_flush":
@@ -283,31 +305,28 @@ suite "dictionaries and liblz4":
           check dst[0 ..< c.compressBlockInto(data, prepared, dst)] == lib
 
   test "differential with LZ4_decompress_safe_usingDict":
-    withExactVersion:
-      var r = initRng(132)
-      for i in 0 ..< 10_000:
-        let dict = randomBytes(r.below(70_000), r.next())
-        let usable = dict[max(0, dict.len - 65536) .. ^1]
-        let (blk, data) = randomBlock(r, 2000, usable)
-        let m =
-          if i mod 2 == 0:
-            blk
-          else:
-            mutate(r, blk)
-        let cap = data.len + r.below(50)
-        let (ok, expected) = libDecompressDict(m, dict, cap)
-        if not ok:
-          continue
-        var dst = newSeq[byte](cap)
-        try:
-          let n = decompressBlockInto(m, dict, dst)
-          check n == expected.len
-          check dst[0 ..< n] == expected
-          check decompressBlock(m, dict, cap) == expected
-        except Lz4Error as e:
-          if "offset 0" notin e.msg:
-            checkpoint "liblz4 accepted, we raised " & $e.kind & ": " & e.msg
-            fail()
+    # Both directions, as without a dictionary.
+    var r = initRng(132)
+    var seen: array[Agreement, int]
+    for i in 0 ..< 10_000:
+      let dict = randomBytes(r.below(70_000), r.next())
+      let usable = dict[max(0, dict.len - 65536) .. ^1]
+      let (blk, data) = randomBlock(r, 2000, usable)
+      let m =
+        if i mod 2 == 0:
+          blk
+        else:
+          mutate(r, blk)
+      let cap = data.len + r.below(50)
+      let a = checkBlockAgainstLib(m, cap, dict, useDict = true)
+      inc seen[a]
+      if a == agBoth:
+        check decompressBlock(m, dict, cap) == libDecompressDict(m, dict, cap).data
+    checkpoint $seen
+    check seen[agBoth] > 1000
+    # How many blocks liblz4 rejects for an end rule depends on its version.
+    if versionOk:
+      check seen[agOnlyOurs] > 300
 
   test "LZ4_decompress_safe_usingDict takes every block that follows the end rules":
     var r = initRng(133)
