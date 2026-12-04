@@ -446,6 +446,45 @@ suite "FrameDecoder":
       check d.feed(more, output) == more.len
       check d.blk.len <= 2 * (1 + more.len)
 
+  test "a block buffer above 64 KiB is freed at the end of its frame":
+    # Compressed blocks that arrive in pieces are gathered in `blk`. One of
+    # a 64 KiB frame (with its checksum) is kept for the next frame, a
+    # larger one (4 MiB, or 8 MiB in a legacy frame) is not.
+    privateAccess(FrameDecoder)
+    const kept = 64 * 1024 + 4
+    let data = textLike(5 shl 20, 95)
+    let small = compressFrame(
+      data[0 ..< 70_000], FrameOptions(blockSize: bs64KiB, blockChecksum: true)
+    )
+    let bigFrame = compressFrame(data, FrameOptions(blockSize: bs4MiB))
+    let legacy = compressLegacyFrame(data)
+    # `large`: whether a block above `kept` went through `blk`; `lastLarge`:
+    # whether the last frame had one (nothing is kept), else the last
+    # frame's 64 KiB block buffer is kept.
+    for (frames, large, lastLarge) in [
+      (small, false, false),
+      (bigFrame, true, true),
+      (bigFrame & small, true, false),
+      (legacy & small, true, false),
+      (legacy, true, true),
+    ]:
+      var d = initFrameDecoder(high(int64))
+      var output: seq[byte]
+      var pos = 0
+      var seen = 0
+      while pos < frames.len:
+        let n = min(10_000, frames.len - pos)
+        d.feedAll(frames.toOpenArray(pos, pos + n - 1), output)
+        seen = max(seen, d.blk.len)
+        pos += n
+      d.finish()
+      check (seen > kept) == large
+      if lastLarge:
+        check d.blk.len == 0
+      else:
+        # The pieces of the 64 KiB blocks went through `blk` too.
+        check d.blk.len > 0 and d.blk.len <= kept
+
   test "an uncompressed block over the limit fails at its header":
     let f = frameHeader(0x60, 0x40) & le32(1000 or 0x8000_0000'u32)
     var d = initFrameDecoder(maxOutputSize = 999)
@@ -782,7 +821,8 @@ suite "readFrameInfo":
 
 suite "regressions":
   test "an empty uncompressed block in every kind of frame":
-    for flg in [0x60'u8, 0x40, 0x70, 0x50]:
+    # Independent or linked, with or without block and content checksums.
+    for flg in [0x60'u8, 0x40, 0x70, 0x50, 0x64, 0x44, 0x74, 0x54]:
       var f = frameHeader(flg, 0x40)
       f.add le32(0x8000_0000'u32)
       if (flg and 0x10) != 0:
@@ -792,6 +832,8 @@ suite "regressions":
       if (flg and 0x10) != 0:
         f.add le32(xxh32([1'u8, 2, 3]))
       f.add le32(0)
+      if (flg and 0x04) != 0:
+        f.add le32(xxh32([1'u8, 2, 3]))
       check decompressFrame(f, high(int)) == @[1'u8, 2, 3]
       var r = initRng(93)
       check decodeInChunks(f, r) == @[1'u8, 2, 3]
@@ -1292,6 +1334,53 @@ suite "reusing a FrameEncoder":
       let opts = FrameOptions(level: level)
       check e.compress(s, opts) == compress(s, opts)
       check e.compress(s, s, opts) == compress(s, s, opts)
+
+  test "finish keeps a buffer of up to 192 KiB for reset, and frees a larger one":
+    # With a FrameDict at an HC level and independent blocks, the buffer
+    # starts with a copy of the dictionary (`bufDict`): a kept buffer keeps
+    # it for the next frame, a freed one forgets it.
+    privateAccess(FrameEncoder)
+    let data = textLike(5 shl 20, 96)
+    let fd = initFrameDict(textLike(65_536, 97))
+    for (opts, useDict, kept) in [
+      (FrameOptions(blockSize: bs64KiB, blockIndependent: false), false, true),
+      (FrameOptions(blockSize: bs4MiB), false, false),
+      (FrameOptions(blockSize: bs4MiB, blockIndependent: false), false, false),
+      (FrameOptions(level: 9, blockSize: bs64KiB), true, true),
+      (FrameOptions(level: 9, blockSize: bs4MiB), true, false),
+    ]:
+      var e =
+        if useDict:
+          initFrameEncoder(fd, opts)
+        else:
+          initFrameEncoder(opts)
+      var output: seq[byte]
+      e.write(data, output)
+      check e.buf.capacity > 0
+      check (e.bufDict != 0) == useDict
+      e.finish(output)
+      if kept:
+        check e.buf.capacity > 0 and e.buf.capacity <= 192 * 1024
+        check (e.bufDict != 0) == useDict
+      else:
+        check e.buf.capacity == 0 and e.bufDict == 0
+      # The kept or new buffer gives the frame of a new encoder.
+      if useDict:
+        e.reset(fd, opts)
+      else:
+        e.reset(opts)
+      output.setLen(0)
+      e.write(data, output)
+      e.finish(output)
+      var fresh =
+        if useDict:
+          initFrameEncoder(fd, opts)
+        else:
+          initFrameEncoder(opts)
+      var want: seq[byte]
+      fresh.write(data, want)
+      fresh.finish(want)
+      check output == want
 
   test "reset drops the frame in progress, and is checked first":
     let a = textLike(100_000, 306)

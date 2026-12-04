@@ -1,6 +1,6 @@
 ## Block format: hand-made blocks and boundary values.
 
-import std/unittest
+import std/[importutils, unittest]
 import lz4, lz4/private/[blockimpl, common, hc]
 import datagen, blockutil, fuzzutil, errorcheck
 
@@ -386,6 +386,19 @@ suite "block compression":
       var c: BlockCompressor
       expectKind ekLimitExceeded:
         discard c.compressBlockInto(big, dst)
+      # The same for the overloads with a dictionary, at the fast and the
+      # HC levels.
+      let dict = textLike(1000)
+      for level in [0, 3]:
+        expectKind ekLimitExceeded:
+          discard compressBlock(big, dict, level)
+        expectKind ekLimitExceeded:
+          discard compressBlockInto(big, dict, dst, level)
+        expectKind ekLimitExceeded:
+          discard c.compressBlockInto(big, dict, dst, level)
+        let bd = initBlockDict(dict, level)
+        expectKind ekLimitExceeded:
+          discard c.compressBlockInto(big, bd, dst)
 
 suite "safe and fast versions":
   test "the decoders agree on valid, mutated and dictionary blocks":
@@ -486,6 +499,34 @@ suite "block decompression with a dictionary":
       check decompressBlockInto(blk, dict, dst) == expected.len
       check dst == expected
 
+  test "an offset out of range is ekMalformed even past the size limit":
+    # 300 literals, then a match 301 bytes back: one byte before the data.
+    # With a limit of 20 the first pass stops at the literals, so only the
+    # second one, which picks the error, reaches the offset.
+    # Each block ends with its final literals, so the offset is its only
+    # fault, and the message names it.
+    const offsetMsg = "offset before the start"
+    let lits = randomBytes(300, 7)
+    let tail = seqBytes([], 0, 0, last = true)
+    check decompressBlock(seqBytes(lits, 300, 4) & tail, 304).len == 304
+    let blk = seqBytes(lits, 301, 4) & tail
+    for limit in [20, 299, 300, 1000]:
+      expectError ekMalformed, offsetMsg:
+        discard decompressBlock(blk, limit)
+      var dst = newSeq[byte](limit)
+      expectError ekMalformed, offsetMsg:
+        discard decompressBlockInto(blk, dst)
+    # The same with a dictionary one byte too short for the offset.
+    let dict = textLike(1000)
+    let dblk = seqBytes(randomBytes(300, 8), 1300, 4) & tail
+    check decompressBlock(dblk, dict, 304).len == 304
+    for limit in [20, 1000]:
+      expectError ekMalformed, offsetMsg:
+        discard decompressBlock(dblk, dict[1 .. ^1], limit)
+      var dst = newSeq[byte](limit)
+      expectError ekMalformed, offsetMsg:
+        discard decompressBlockInto(dblk, dict[1 .. ^1], dst)
+
   test "limits and errors":
     let dict = textLike(1000)
     var blk = seqBytes([], 1000, 50)
@@ -522,6 +563,23 @@ suite "high compression (levels 2 to 12)":
         if decompressBlock(c, data.len) != data:
           checkpoint name & " level " & $level
           fail()
+
+  test "levels above 12 give the blocks of level 12":
+    let dict = textLike(65_536, 31)
+    let inputs =
+      [zeros(1000), textLike(20), textLike(50_000), mixed(150_000), randomBytes(5000)]
+    for data in inputs:
+      let want = compressBlock(data, 12)
+      let wantDict = compressBlock(data, dict, 12)
+      var c: BlockCompressor
+      var dst = newSeq[byte](compressBound(data.len))
+      let n12 = c.compressBlockInto(data, initBlockDict(dict, 12), dst)
+      let wantPrepared = dst[0 ..< n12]
+      for level in [13, 14, 100, high(int)]:
+        check compressBlock(data, level) == want
+        check compressBlock(data, dict, level) == wantDict
+        let n = c.compressBlockInto(data, initBlockDict(dict, level), dst)
+        check dst[0 ..< n] == wantPrepared
 
   test "higher levels compress text better than the fast level":
     let data = textLike(300_000)
@@ -666,6 +724,57 @@ suite "high compression (levels 2 to 12)":
       checkSafeFastHCDictCtx(data, dictLen, cap, level)
 
 suite "block compression with a dictionary":
+  test "HC blocks above 1 MiB free the joined copy, and later blocks are the same":
+    # A BlockCompressor keeps the dictionary and the block in one buffer at
+    # the HC levels (`joined`), but not for a block above 1 MiB. Forgetting
+    # which dictionary that buffer held would leave the next block of the
+    # same BlockDict compressed against a dictionary that is not there.
+    privateAccess(BlockCompressor)
+    let dict = textLike(65_536, 41)
+    let big = textLike((1 shl 20) + 1, 42)
+    let small = textLike(70_001, 43)
+    const level = 3
+    let bd = initBlockDict(dict, level)
+    var c: BlockCompressor
+    for (data, kept) in [(big, false), (small, true), (big, false)]:
+      var dst = newSeq[byte](compressBound(data.len))
+      let n = c.compressBlockInto(data, bd, dst)
+      var fresh: BlockCompressor
+      var want = newSeq[byte](compressBound(data.len))
+      want.setLen(fresh.compressBlockInto(data, bd, want))
+      check dst[0 ..< n] == want
+      check decompressBlock(want, dict, data.len) == data
+      if kept:
+        check c.joined.len == dict.len + data.len and c.joinedDict != 0
+      else:
+        check c.joined.len == 0 and c.joinedDict == 0
+    # The overload that reads the dictionary on every call. It never
+    # remembers a dictionary: `joinedDict` stays 0 whether `joined` is kept
+    # or freed.
+    let other = textLike(65_536, 44)
+    for (data, kept) in [(small, true), (big, false), (small, true)]:
+      var dst = newSeq[byte](compressBound(data.len))
+      let n = c.compressBlockInto(data, other, dst, level)
+      check dst[0 ..< n] == compressBlock(data, other, level)
+      check c.joinedDict == 0
+      if kept:
+        check c.joined.len == other.len + data.len
+      else:
+        check c.joined.len == 0
+    # A raw-dictionary block right after a kept BlockDict block replaces the
+    # dictionary in `joined`: the next block of the BlockDict must copy its
+    # own again.
+    var dst = newSeq[byte](compressBound(small.len))
+    discard c.compressBlockInto(small, bd, dst)
+    check c.joinedDict != 0
+    discard c.compressBlockInto(small, other, dst, level)
+    check c.joinedDict == 0
+    let n = c.compressBlockInto(small, bd, dst)
+    var fresh: BlockCompressor
+    var want = newSeq[byte](compressBound(small.len))
+    want.setLen(fresh.compressBlockInto(small, bd, want))
+    check dst[0 ..< n] == want
+
   test "fast and HC round trips":
     var r = initRng(151)
     for i in 0 ..< 200:
