@@ -1004,7 +1004,8 @@ proc decompressFrame*(
   ## the caller expects, or high(int) for no limit. Raises ekMalformed for
   ## invalid data, ekChecksum for a checksum mismatch, ekUnsupported when a
   ## frame with a dictionary id needs a dictionary that was not given, and
-  ## ekInvalidArgument when `maxOutputSize` is negative.
+  ## ekInvalidArgument when `maxOutputSize` is negative. The blocks are
+  ## checked as `decompressBlock` checks them (the end rules are not).
   var d = initFrameDecoder(maxOutputSize)
   d.decodeAll(src, result)
 

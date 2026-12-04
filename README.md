@@ -6,7 +6,12 @@ and decompression, one-shot and streaming.
 - No C library: no `importc` of liblz4, no `dynlib`.
 - Compatible with the reference implementation: frames and blocks made by
   `lz4` / liblz4 decode here, and the other way round, as the tests check
-  against liblz4 and the `lz4` tool (v1.10.0).
+  against liblz4 and the `lz4` tool (v1.10.0). The decoders accept a little
+  more: blocks that break end rules 2 and 3 of the block format (rules for
+  encoders, which liblz4 checks only on some code paths), and legacy
+  frames in `decompressFrame`; they reject offset 0, which liblz4 accepts.
+  The tests and the `lf_diff_*` fuzz targets check that these are the
+  only differences.
 - Memory safe on untrusted input, even with `-d:danger`: the code checks
   every read and write itself instead of relying on Nim's runtime checks.
   The fuzzers (`nimble fuzzAsan`, libFuzzer targets in `fuzz/`) run with

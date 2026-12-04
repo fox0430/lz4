@@ -100,6 +100,8 @@ task fuzzLibFuzzer, "Build the libFuzzer targets in fuzz/ (needs clang)":
   for f in listFiles("fuzz"):
     let name = f.extractFilename
     if name.startsWith("lf_") and name.endsWith(".nim"):
-      exec "nim c --hints:off --noMain -d:danger -d:useMalloc --cc:clang" &
-        " --debugger:native --passC:" & lf &
+      # noSignalHandler: Nim's handlers would replace libFuzzer's, which
+      # save the input that crashes.
+      exec "nim c --hints:off --noMain -d:danger -d:useMalloc -d:noSignalHandler" &
+        " --cc:clang" & " --debugger:native --passC:" & lf &
         " --passC:-fno-sanitize-recover=all --passL:" & lf & " " & quoteShell(f)

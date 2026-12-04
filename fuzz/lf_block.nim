@@ -5,17 +5,9 @@
 ## rest is the block.
 
 import fuzzutil
+import lfutil
 
-proc NimMain() {.importc.}
-
-proc LLVMFuzzerInitialize(
-    argc: ptr cint, argv: ptr ptr cstring
-): cint {.exportc, cdecl.} =
-  NimMain()
-
-proc LLVMFuzzerTestOneInput(
-    data: ptr UncheckedArray[byte], len: csize_t
-): cint {.exportc, cdecl.} =
+fuzzTarget:
   if len < 2:
     return 0
   let cap = int(data[0]) or (int(data[1]) shl 8)
