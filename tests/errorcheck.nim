@@ -26,3 +26,16 @@ template expectError*(k: Lz4ErrorKind, msgPart: string, body: untyped) =
       checkpoint "got " & $e.kind & ": " & e.msg
     check e.kind == k
     check strutils.contains(e.msg, msgPart)
+
+template expectAssert*(msgPart: string, body: untyped) =
+  ## Checks that `body` fails an assertion whose message contains `msgPart`:
+  ## another assertion failing first does not count. Defects cannot be
+  ## caught with --panics:on, so callers gate this on that option.
+  try:
+    body
+    checkpoint "no assertion failed"
+    fail()
+  except AssertionDefect as e:
+    if not strutils.contains(e.msg, msgPart):
+      checkpoint "got: " & e.msg
+    check strutils.contains(e.msg, msgPart)

@@ -2,6 +2,7 @@
 ## and decoding for the frame encoder and decoder of `lz4/streaming`.
 
 import common, blockimpl, hc, xxhash32
+export blockimpl.id # PreparedDict.hc.id, for lz4/streaming
 
 const
   LegacyMaxStored* = LegacyBlockSize + LegacyBlockSize div 255 + 16
@@ -192,8 +193,7 @@ proc setDictionary*(c: var FrameCompressor, buf: openArray[byte], dictLen: int) 
     # compressData).
     c.afterDict = dictLen
     if not c.usesHc:
-      # Every position, as LZ4F indexes its dictionaries.
-      loadDictTable(c.table, buf, dictLen, every = true)
+      loadDict(c.table, buf, dictLen, dkFrame)
       c.base = dictBase(dictLen)
   elif dictLen > 0:
     # Independent blocks start each from the dictionary's state.
@@ -268,7 +268,7 @@ proc startAfterDict(c: var FrameCompressor, src: openArray[byte], start, iend: i
     if c.prepared != nil:
       copyDictHc(c.linkedHc, c.prepared.hc, c.level)
     else:
-      c.linkedHc.hcLoadHistory(src, 0, start, c.level, apart = true)
+      loadDict(c.linkedHc, src, start, c.level)
   else:
     if c.prepared == nil:
       c.dictCtx = initDictState(src.toOpenArray(0, start - 1), c.level, dkFrame)

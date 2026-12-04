@@ -819,3 +819,205 @@ suite "block compression with a dictionary":
     var c: BlockCompressor
     check not compiles(decompressBlock(compressBlock(data), dict))
     check not compiles(c.compressBlock(data, dict))
+
+suite "dictionary state contracts":
+  # The internal procs check what their callers must give them, so that a
+  # mistake fails an assertion rather than reading out of bounds or making a
+  # malformed block.
+  when not compileOption("panics"):
+    test "a dictionary longer than 64 KiB is not indexed":
+      let big = textLike(70_000, 150)
+      expectAssert "a dictionary longer than 64 KiB":
+        discard initDictState(big, 0, dkBlock)
+      expectAssert "a dictionary longer than 64 KiB":
+        discard initDictState(big, 9, dkFrame)
+      var table: HashTable
+      expectAssert "a dictionary longer than 64 KiB or than its buffer":
+        loadDictTable(table, big, big.len)
+      expectAssert "a dictionary longer than 64 KiB or than its buffer":
+        loadDictTable(table, big.toOpenArray(0, 99), 200)
+
+    test "a dictionary state of the wrong kind is not copied or searched":
+      let dict = textLike(20_000, 151)
+      let data = textLike(3000, 152)
+      let src = dict & data
+      var table: HashTable
+      var s = newHcState()
+      var dst = newSeq[byte](compressBound(data.len))
+      for d in [DictState(), initDictState(dict, 9, dkBlock)]:
+        expectAssert "not a fast dictionary state":
+          copyDictTable(table, d)
+      for d in [DictState(), initDictState(dict, 0, dkFrame)]:
+        expectAssert "not an HC dictionary state":
+          copyDictHc(s[], d, 9)
+        s[].hcStart(dict.len, 9)
+        expectAssert "not an HC dictionary state":
+          discard compressLinkedCtx(s[], d, src, dict.len, src.len, dst)
+
+    test "compressAfterDict needs a dictionary":
+      # Empty states with a level, as an empty BlockDict has: unlike
+      # DictState() (level 0), they pass the compressor check at the HC
+      # levels. Each case reached a crash or a malformed block before.
+      for (level, kind, n) in [
+        (9, dkBlock, 5000), # never-started HcBox, no restore: an offset 0
+        (12, dkBlock, 5000),
+        (9, dkBlock, 3000), # restore
+        (9, dkFrame, 2000), # ctx
+        (0, dkBlock, DictCtxMax), # ctx
+        (0, dkBlock, 5000), # copy
+        (-3, dkFrame, MinLength),
+      ]:
+        let d = initDictState([], level, kind)
+        let data = textLike(n, uint64(160 + n))
+        var table: HashTable
+        var nextCtx = 0
+        var hc = newHcBox(carried = false)
+        var dst = newSeq[byte](compressBound(n))
+        expectAssert "no dictionary":
+          discard compressAfterDict(
+            table, nextCtx, hc, d, level, data, [], dst, inPlace = true
+          )
+        if not isHcLevel(level):
+          expectAssert "no dictionary":
+            discard compressAfterDict(
+              table, nextCtx, hc, d, level, data, [], dst, inPlace = false
+            )
+
+    test "compressAfterDict needs the bytes of the state's dictionary":
+      # Positions come from the length of the bytes given: a shorter tail
+      # made blocks that point before the dictionary.
+      let dict = textLike(60_000, 170)
+      for kind in [dkBlock, dkFrame]:
+        let d = initDictState(dict, 0, kind)
+        for n in [DictCtxMax, 3000]: # ctx, copy
+          let data = textLike(n, uint64(171 + n))
+          var table: HashTable
+          var nextCtx = 0
+          var hc = newHcBox(carried = false)
+          var dst = newSeq[byte](compressBound(n))
+          for tail in [100, 5000, 59_000]:
+            expectAssert "a dictionary other than the state's":
+              discard compressAfterDict(
+                table,
+                nextCtx,
+                hc,
+                d,
+                0,
+                data,
+                dict.toOpenArray(dict.len - tail, dict.high),
+                dst,
+                inPlace = false,
+              )
+      for level in [0, 9]:
+        let d = initDictState(dict, level, dkBlock)
+        var table: HashTable
+        var nextCtx = 0
+        var hc = newHcBox(carried = false)
+        var dst = newSeq[byte](1000)
+        expectAssert "a block before the end of its dictionary":
+          discard compressAfterDict(
+            table,
+            nextCtx,
+            hc,
+            d,
+            level,
+            dict.toOpenArray(0, 999),
+            [],
+            dst,
+            inPlace = true,
+          )
+
+    test "hcCompress does not compress a block twice on one state":
+      # A 0 leaves the state advanced: a retry on it made a block referring
+      # to itself (offset 0).
+      let data = textLike(4000, 180)
+      let s = newHcState()
+      s[].hcStart(0, 9)
+      var small = newSeq[byte](50)
+      check s[].hcCompress(data, 0, data.len, small) == 0
+      var dst = newSeq[byte](compressBound(data.len))
+      expectAssert "a block not right after the history":
+        discard s[].hcCompress(data, 0, data.len, dst)
+      # Started again, it gives the usual block.
+      s[].hcStart(0, 9)
+      let n = s[].hcCompress(data, 0, data.len, dst)
+      check dst[0 ..< n] == compressBlock(data, 9)
+
+    test "hcCompress needs a started state and a block within its input":
+      let data = textLike(3000, 181)
+      var dst = newSeq[byte](compressBound(data.len))
+      expectAssert "a state never started":
+        discard newHcState()[].hcCompress(data, 0, data.len, dst)
+      let s = newHcState()
+      s[].hcStart(0, 9)
+      expectAssert "a block out of the input":
+        discard s[].hcCompress(data.toOpenArray(0, 999), 0, data.len, dst)
+      s[].hcStart(0, 9)
+      expectAssert "a block out of the input":
+        discard s[].hcCompress(data, 10, 5, dst)
+
+    test "hcCompressCtx needs a history right after the dictionary":
+      let dict = textLike(10_000, 182)
+      let src = dict & textLike(2000, 183)
+      let ctx = newHcState()
+      loadDict(ctx[], dict, dict.len, Lz4fDictLevel)
+      var dst = newSeq[byte](compressBound(src.len))
+      let s = newHcState()
+      s[].hcStart(dict.len, 9)
+      let n = s[].hcCompressCtx(src, dict.len, src.len, dst, ctx[])
+      check n > 0
+      check decompressBlock(dst.toOpenArray(0, n - 1), dict, src.len - dict.len) ==
+        src[dict.len .. ^1]
+      for start in [5000, 12_000]:
+        s[].hcStart(start, 9)
+        expectAssert "a history not right after the dictionary":
+          discard s[].hcCompressCtx(src, start, src.len, dst, ctx[])
+
+    test "an lz4mid block searches a dictionary loaded with chains only":
+      let dict = textLike(10_000, 184)
+      let src = dict & textLike(2000, 185)
+      var dst = newSeq[byte](compressBound(src.len))
+      let s = newHcState()
+      let chains = newHcState()
+      loadDict(chains[], dict, dict.len, Lz4fDictLevel)
+      s[].hcStart(dict.len, 2)
+      let n = s[].hcCompressCtx(src, dict.len, src.len, dst, chains[])
+      check n > 0
+      check decompressBlock(dst.toOpenArray(0, n - 1), dict, src.len - dict.len) ==
+        src[dict.len .. ^1]
+      let mid = newHcState()
+      loadDict(mid[], dict, dict.len, 2)
+      s[].hcStart(dict.len, 2)
+      expectAssert "an lz4mid dictionary loaded for another search":
+        discard s[].hcCompressCtx(src, dict.len, src.len, dst, mid[])
+
+  test "a BlockCompressor retried after a 0 gives the block of a new one":
+    # The contract the callers of hcCompress keep: a failed block is never
+    # retried on the state it advanced. Lengths around MidRestoreMax and
+    # RestoreMax, where a BlockDict's HC state is put back after the block.
+    let dictBytes = textLike(30_000, 190)
+    for level in [-5, 0, 1, 2, 3, 9, 10, 12]:
+      let bd = initBlockDict(dictBytes, level)
+      var c: BlockCompressor
+      for n in [20, 900, 1100, 3000, 4000, 4200, 5000, 70_000]:
+        let data = textLike(n, uint64(191 + n))
+        for path in 0 .. 2:
+          template run(cc: var BlockCompressor, dst: var seq[byte]): int =
+            case path
+            of 0:
+              cc.compressBlockInto(data, dst, level)
+            of 1:
+              cc.compressBlockInto(data, dictBytes, dst, level)
+            else:
+              cc.compressBlockInto(data, bd, dst)
+
+          var fresh: BlockCompressor
+          var want = newSeq[byte](compressBound(n))
+          want.setLen(fresh.run(want))
+          var small = newSeq[byte](want.len - 1)
+          check c.run(small) == 0
+          var dst = newSeq[byte](compressBound(n))
+          let got = c.run(dst)
+          if dst[0 ..< got] != want:
+            checkpoint "level " & $level & ", n " & $n & ", path " & $path
+          check dst[0 ..< got] == want
