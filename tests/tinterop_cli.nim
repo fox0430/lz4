@@ -373,7 +373,11 @@ suite "lz4 CLI, legacy frame compression":
     # Up to three 8 MiB blocks, fast and HC levels, read as lz4 -l reads
     # them (level 2 is the fast compressor, --fast=N acceleration N).
     let huge = mixed(17_000_000, 221)
+    # Blocks above 8 MiB once compressed (legacy blocks are never stored).
+    let random = randomBytes(8 * 1024 * 1024 + 1, 222)
     for (data, level, args) in [
+      (random, 0, "-l"),
+      (random, 3, "-l -3"),
       (small, 0, "-l"),
       (big, 0, "-l"),
       (huge, 0, "-l"),

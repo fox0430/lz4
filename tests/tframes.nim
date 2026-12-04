@@ -2,6 +2,7 @@
 
 import std/[os, strutils, unittest]
 import lz4, lz4/private/xxhash32
+from lz4/private/common import LegacyBlockSize, readLE32
 import datagen, blockutil, errorcheck
 
 suite "frame round trip":
@@ -25,6 +26,18 @@ suite "frame round trip":
     for level in [low(int), -1000, -1, 0, 1, 2, 9, 12, high(int)]:
       check decompressFrame(compressFrame(data, FrameOptions(level: level)), high(int)) ==
         data
+
+  test "levels above 12 give the frames of level 12":
+    let dict = textLike(65_536, 11)
+    for data in [textLike(20), textLike(50_000), mixed(150_000)]:
+      for indep in [true, false]:
+        let want = compressFrame(data, FrameOptions(blockIndependent: indep, level: 12))
+        let wantDict =
+          compressFrame(data, dict, FrameOptions(blockIndependent: indep, level: 12))
+        for level in [13, 100, high(int)]:
+          let opts = FrameOptions(blockIndependent: indep, level: level)
+          check compressFrame(data, opts) == want
+          check compressFrame(data, dict, opts) == wantDict
 
   test "string API":
     let s = "hello hello hello hello hello, LZ4 frame"
@@ -381,6 +394,23 @@ suite "legacy frame compression":
     # The string API.
     check decompress(compressLegacy("hello hello hello hello"), high(int)) ==
       "hello hello hello hello"
+
+  test "incompressible 8 MiB blocks, larger than 8 MiB once compressed":
+    # Legacy blocks are never stored, so random data gives blocks above
+    # 8 MiB, up to compressBound (the decoder reads sizes up to that as
+    # blocks, and larger ones as the magic number of the next frame).
+    let bound = compressBound(LegacyBlockSize)
+    let data = randomBytes(LegacyBlockSize + 1, 204)
+    for level in [0, 3]:
+      let f = compressLegacyFrame(data, level)
+      let first = int(readLE32(f, 4))
+      check first > LegacyBlockSize and first <= bound
+      let second = int(readLE32(f, 8 + first))
+      check second == 2 # 1 literal
+      check f.len == 12 + first + second
+      check decompressFrame(f, high(int)) == data
+      check decompressFrame(f & compressFrame(data[0 ..< 100]), high(int)) ==
+        data & data[0 ..< 100]
 
   test "levels are read as lz4 -l reads them":
     # Fast below 3 with acceleration -level, HC from 3 on: one block equals
