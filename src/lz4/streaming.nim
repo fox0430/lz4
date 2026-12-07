@@ -20,16 +20,31 @@ type
   FrameDict* = object
     ## A dictionary prepared once for compressing many frames at any level
     ## (see `initFrameDict`). The one-shot procs only read it, so one
-    ## FrameDict can serve encoders in several threads. Share it rather than
-    ## copies: copies share its tables through non-atomic refs. An encoder
-    ## started with it must also stay in its thread until `finish`.
+    ## FrameDict can serve them in several threads. A `FrameEncoder` started
+    ## with it refers to it until `finish`, without atomic counting: the
+    ## encoders of one FrameDict, and the encoders' copies, must all be in
+    ## one thread. Copies have tables of their own (about 350 KiB, made
+    ## again by every copy): give each other thread that starts encoders a
+    ## copy. With `--mm:refc`, make the copy in the thread that uses it.
     p: ref PreparedDict # nil: no dictionary
 
+proc `=copy`*(dst: var FrameDict, src: FrameDict) =
+  ## Copies `src` with its tables, so that the copy can serve another thread.
+  ## The tables are always made again: an encoder may still refer to those
+  ## of `dst`.
+  if dst.p != src.p:
+    if src.p == nil:
+      dst.p = nil
+    else:
+      dst.p = new PreparedDict
+      dst.p[] = src.p[]
+
+type
   FrameEncoder* = object
     ## Streaming frame compressor (see `initFrameEncoder`). It can go on to
     ## more frames, keeping its tables (see `reset` and
     ## `compressFrame(e, src, opts)`). A copy continues the frame in the
-    ## same thread, sharing dictionary state through non-atomic refs.
+    ## same thread, sharing the FrameDict it was started with.
     ready: bool # set by initFrameEncoder
     opts: FrameOptions
     contentSize: int64 # -1: not written
@@ -185,7 +200,7 @@ proc init(
   ## initFrame with the prepared dictionary `p[]` (none when nil or empty),
   ## which must outlive the frame (see `keep`).
   e.initFrame(opts, contentSize)
-  if p == nil or p.data.len == 0:
+  if p == nil or p[].data.len == 0:
     e.bufDict = 0
     return
   if readsPrepared(opts.level, not opts.blockIndependent):
@@ -196,13 +211,13 @@ proc init(
   # As with a dictionary as it is, but independent blocks leave the copy
   # for the next frame.
   e.pdict = p
-  e.dictLen = p.data.len
+  e.dictLen = p[].data.len
   e.winLen = e.dictLen
-  let id = p.hc.id
+  let id = p[].id
   let there = e.bufDict == id and e.buf.capacity >= e.bufferLen
   e.makeBuffer(e.dictLen)
   if not there:
-    copyMem(e.buf[0].addr, p.data[0].unsafeAddr, e.dictLen)
+    copyMem(e.buf[0].addr, p[].data[0].unsafeAddr, e.dictLen)
   e.bufDict = if opts.blockIndependent: id else: 0
 
 func prepared(d: FrameDict): ptr PreparedDict =

@@ -137,7 +137,10 @@ proc dictFrameSome(r: var Rng, e: var FrameEncoder, dicts: seq[FuzzDict]) =
   ## Frames with a prepared dictionary, one-shot and streamed in random
   ## pieces (and flushes), through `e`, which goes on from the frames of
   ## streamSome: the bytes of the dictionary as it is.
-  let d = dicts[r.below(dicts.len)]
+  let i = r.below(dicts.len)
+  template d(): FuzzDict =
+    dicts[i] # not a copy: that makes new tables
+
   var opts = randomFrameOptions(r)
   if r.below(2) == 0:
     opts.level = [2, 3, 9, 10, 12][r.below(5)]

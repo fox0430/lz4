@@ -1,5 +1,8 @@
 ## Internal module, not part of the API.
 ##
+## Its exports are for the other modules and the tests; those only for the
+## tests say "Exported for the tests".
+##
 ## XXH32, written from the xxHash specification. Used for the frame header,
 ## block and content checksums.
 
@@ -12,11 +15,17 @@ const
   Prime3 = 3266489917'u32
   Prime4 = 668265263'u32
   Prime5 = 374761393'u32
+  Init1 = Prime1 + Prime2 ## the accumulators' start for seed 0
+  Init2 = Prime2
+  Init3 = 0'u32
+  Init4 = 0'u32 - Prime1
 
 type Xxh32State* = object
   ## Streaming state: four accumulators, the pending stripe and the total
-  ## length.
+  ## length. The zero value is the state of seed 0 (`initXxh32()`).
   v1, v2, v3, v4: uint32
+    ## the accumulators minus their start for seed 0 (Init1 .. Init4), so
+    ## that they start at the seed
   seed: uint32
   buf: array[16, byte]
   bufLen: int
@@ -45,22 +54,17 @@ func finalize(h: uint32, tail: openArray[byte]): uint32 =
   h xor (h shr 16)
 
 func initXxh32*(seed = 0'u32): Xxh32State =
-  Xxh32State(
-    v1: seed + Prime1 + Prime2,
-    v2: seed + Prime2,
-    v3: seed,
-    v4: seed - Prime1,
-    seed: seed,
-  )
+  ## The state of `seed` before any data; for seed 0, the zero value.
+  Xxh32State(v1: seed, v2: seed, v3: seed, v4: seed, seed: seed)
 
 proc stripesImpl(
     s: var Xxh32State, data: openArray[byte], first, last: int, fast: static bool
 ) =
   ## Consumes the 16-byte stripes in `data[first ..< last]`.
-  var v1 = s.v1
-  var v2 = s.v2
-  var v3 = s.v3
-  var v4 = s.v4
+  var v1 = s.v1 + Init1
+  var v2 = s.v2 + Init2
+  var v3 = s.v3 + Init3
+  var v4 = s.v4 + Init4
   var i = first
   when fast:
     let p = bytesOf(data)
@@ -77,10 +81,10 @@ proc stripesImpl(
     v3 = round(v3, lane(i + 8))
     v4 = round(v4, lane(i + 12))
     i += 16
-  s.v1 = v1
-  s.v2 = v2
-  s.v3 = v3
-  s.v4 = v4
+  s.v1 = v1 - Init1
+  s.v2 = v2 - Init2
+  s.v3 = v3 - Init3
+  s.v4 = v4 - Init4
 
 proc stripes(s: var Xxh32State, data: openArray[byte], first, last: int) {.inline.} =
   stripesImpl(s, data, first, last, not useSafe)
@@ -109,8 +113,8 @@ func merge(s: Xxh32State, total: uint64): uint32 {.inline.} =
   ## length: the hash before `finalize`.
   result =
     if total >= 16:
-      rotateLeftBits(s.v1, 1) + rotateLeftBits(s.v2, 7) + rotateLeftBits(s.v3, 12) +
-        rotateLeftBits(s.v4, 18)
+      rotateLeftBits(s.v1 + Init1, 1) + rotateLeftBits(s.v2 + Init2, 7) +
+        rotateLeftBits(s.v3 + Init3, 12) + rotateLeftBits(s.v4 + Init4, 18)
     else:
       s.seed + Prime5
   result += uint32(total and 0xFFFF_FFFF'u64)
@@ -125,9 +129,12 @@ proc xxh32Impl(data: openArray[byte], seed: uint32, fast: static bool): uint32 =
   finalize(s.merge(uint64(data.len)), data.toOpenArray(full, data.len - 1))
 
 proc xxh32Safe*(data: openArray[byte], seed = 0'u32): uint32 =
+  ## `xxh32` in the safe version. Exported for the tests, which compare the
+  ## two versions in one build.
   xxh32Impl(data, seed, false)
 
 proc xxh32Fast*(data: openArray[byte], seed = 0'u32): uint32 =
+  ## `xxh32` in the fast version. Exported for the tests.
   xxh32Impl(data, seed, true)
 
 proc xxh32*(data: openArray[byte], seed = 0'u32): uint32 =

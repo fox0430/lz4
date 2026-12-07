@@ -95,6 +95,10 @@ With `std/streams`, `import lz4/streamio` gives `compressStream(input,
 output, opts)` and `decompressStream(input, output, maxOutputSize)` (and
 overloads that take a dictionary).
 
+The modules under `lz4/private/` are internal. They are installed because
+the public modules import them, but they may change in any release without
+notice.
+
 ### Untrusted input
 
 The decompression procs take a `maxOutputSize`, the most they may produce,

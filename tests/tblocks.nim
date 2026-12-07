@@ -4,6 +4,27 @@ import std/[importutils, unittest]
 import lz4, lz4/private/[blockimpl, common, hc]
 import datagen, blockutil, fuzzutil, errorcheck
 
+when compileOption("threads") and not defined(gcRefc):
+  import std/typedthreads
+
+  type CopyJob = object
+    dict: ptr BlockDict
+    data: ptr seq[byte]
+    own: bool # every copy had tables of its own
+    output: seq[byte]
+
+  proc compressWithCopies(job: ptr CopyJob) {.thread.} =
+    ## Compresses `job.data` with copies of `job.dict` made and dropped here.
+    privateAccess(BlockDict)
+    job.own = true
+    for round in 0 ..< 10:
+      let d = job.dict[]
+      job.own = job.own and ownTables(d.state, job.dict[].state)
+      var c: BlockCompressor
+      var dst = newSeq[byte](compressBound(job.data[].len))
+      dst.setLen(c.compressBlockInto(job.data[], d, dst))
+      job.output = dst
+
 suite "block decompression":
   test "empty block":
     check decompressBlock([0x00'u8], 100).len == 0
@@ -309,7 +330,10 @@ suite "block compression":
     for i in 0 ..< 600:
       if r.below(4) == 0:
         j = r.below(prepared.len)
-      let (k, level, d) = prepared[j]
+      let (k, level) = (prepared[j].k, prepared[j].level)
+      template d(): BlockDict =
+        prepared[j].d # not a copy: that makes new tables
+
       let n =
         case r.below(8)
         of 0:
@@ -820,6 +844,83 @@ suite "block compression with a dictionary":
     check not compiles(decompressBlock(compressBlock(data), dict))
     check not compiles(c.compressBlock(data, dict))
 
+  test "a copy over a state of another search leaves no chains behind":
+    # lz4mid copies no chain table; those of the earlier dictionary must not
+    # stay in the state.
+    privateAccess(BlockDict)
+    privateAccess(DictState)
+    privateAccess(HcState)
+    proc chainsClear(d: BlockDict): bool =
+      for v in d.state.hc.chainTable:
+        if v != 0:
+          return false
+      true
+
+    let data = textLike(5000, 161)
+    let mid = initBlockDict(textLike(30_000, 159), 2)
+    var b = initBlockDict(textLike(30_000, 160), 9)
+    check not chainsClear(b)
+    b = mid
+    check b.state.hc.level == 2 and chainsClear(b) and ownTables(b.state, mid.state)
+    var c: BlockCompressor
+    var x = newSeq[byte](compressBound(data.len))
+    var y = newSeq[byte](compressBound(data.len))
+    x.setLen(c.compressBlockInto(data, mid, x))
+    y.setLen(c.compressBlockInto(data, b, y))
+    check x == y
+
+  test "a copy of a BlockDict has tables of its own":
+    # And gives the same blocks, also once the original is gone: a copy can
+    # serve another thread.
+    privateAccess(BlockDict)
+    let data = textLike(5000, 156)
+    for dictLen in [0, 30_000]:
+      let dict = textLike(dictLen, 157)
+      for level in [0, 2, 9]:
+        var want = newSeq[byte](compressBound(data.len))
+        want.setLen(compressBlockInto(data, dict, want, level))
+        var orig = initBlockDict(dict, level)
+        let a = orig
+        var b = initBlockDict(textLike(1000, 158), level)
+        b = orig # over tables of its own
+        var f = initBlockDict(textLike(1000, 158), if level >= 2: 0 else: 9)
+        f = orig # over tables of the other kind
+        let (c, _) = (orig, 0)
+        let all = @[orig]
+        let d = all[0]
+        var e = orig
+        let alias = addr e
+        e = alias[] # onto itself
+        for x in [a.addr, b.addr, c.addr, d.addr, e.addr, f.addr]:
+          check ownTables(x[].state, orig.state)
+          check x[].state.id == orig.state.id
+          check x[].data == orig.data
+        orig = BlockDict()
+        for x in [a, b, c, d, e, f]:
+          var bc: BlockCompressor
+          var dst = newSeq[byte](compressBound(data.len))
+          check dst[0 ..< bc.compressBlockInto(data, x, dst)] == want
+
+  when compileOption("threads") and not defined(gcRefc):
+    test "copies of a BlockDict compress in several threads":
+      # The copies used to share the tables through non-atomic refs, which
+      # ThreadSanitizer reported as races; here only the blocks are checked.
+      let data = textLike(20_000, 159)
+      for level in [0, 9]:
+        var bd = initBlockDict(textLike(30_000, 160), level)
+        var want = newSeq[byte](compressBound(data.len))
+        var c: BlockCompressor
+        want.setLen(c.compressBlockInto(data, bd, want))
+        var jobs: array[4, CopyJob]
+        var threads: array[4, Thread[ptr CopyJob]]
+        for i in 0 ..< jobs.len:
+          jobs[i] = CopyJob(dict: bd.addr, data: data.unsafeAddr)
+          createThread(threads[i], compressWithCopies, jobs[i].addr)
+        joinThreads(threads)
+        for job in jobs:
+          check job.own
+          check job.output == want
+
 suite "dictionary state contracts":
   # The internal procs check what their callers must give them, so that a
   # mistake fails an assertion rather than reading out of bounds or making a
@@ -990,6 +1091,21 @@ suite "dictionary state contracts":
       s[].hcStart(dict.len, 2)
       expectAssert "an lz4mid dictionary loaded for another search":
         discard s[].hcCompressCtx(src, dict.len, src.len, dst, mid[])
+
+    test "the HC procs need an HC level":
+      # The level parameters have no entry below 0: a negative level read
+      # before them.
+      let dict = textLike(1000, 186)
+      let s = newHcState()
+      for level in [-1, 0, 1]:
+        expectAssert "not an HC level":
+          s[].hcStart(0, level)
+        expectAssert "not an HC level":
+          loadDict(s[], dict, dict.len, level)
+      s[].hcStart(0, 9)
+      for level in [-1, 0, 1]:
+        expectAssert "not an HC level":
+          s[].setLevel(level)
 
   test "a BlockCompressor retried after a 0 gives the block of a new one":
     # The contract the callers of hcCompress keep: a failed block is never

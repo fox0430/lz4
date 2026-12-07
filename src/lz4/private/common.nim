@@ -1,6 +1,9 @@
 ## Internal module, not part of the API: constants, little-endian helpers,
 ## output buffers and the compressors' byte readers and match counter,
 ## shared by the other modules. It exports `lz4/types` to them.
+##
+## Its exports are for the other modules and the tests; those only for the
+## tests say "Exported for the tests".
 
 import std/[bitops, endians]
 import ../types
@@ -60,10 +63,6 @@ func readLE32*(a: openArray[byte], i: int): uint32 {.inline.} =
 
 func readLE64*(a: openArray[byte], i: int): uint64 {.inline.} =
   uint64(readLE32(a, i)) or (uint64(readLE32(a, i + 4)) shl 32)
-
-proc writeLE16*(a: var openArray[byte], i: int, v: uint16) {.inline.} =
-  a[i] = byte(v and 0xFF)
-  a[i + 1] = byte(v shr 8)
 
 proc writeLE32*(a: var openArray[byte], i: int, v: uint32) {.inline.} =
   a[i] = byte(v and 0xFF)

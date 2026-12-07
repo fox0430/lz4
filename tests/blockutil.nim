@@ -1,6 +1,7 @@
 ## Helpers that build LZ4 blocks and frames by hand for the tests.
 
-import lz4, lz4/private/xxhash32
+import lz4
+from lz4/private/xxhash32 import xxh32
 
 proc seqBytes*(lits: openArray[byte], offset, matchLen: int, last = false): seq[byte] =
   ## One sequence: literals, then (unless `last`) a match. `offset` must fit
