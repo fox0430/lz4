@@ -565,6 +565,16 @@ proc hcImpl(
   ## (index(start) = s.endIdx), into `dst`. Returns the size, or 0 when it
   ## does not fit. With `withCtx`, `ctx` is searched as in dictSearch.
   mixin sb, rd16, rd32, rd64, isb, ird16, ird32, ird64, srcAddr
+  # The callers' contract, checked once per block: the fast readers do not
+  # check bounds, and a block retried on the state a failed attempt advanced
+  # would refer to itself (offset 0).
+  doAssert start <= iend and iend <= src.len, "a block out of the input"
+  doAssert start + s.base == s.endIdx, "a block not right after the history"
+  doAssert s.lowLimit >= WindowSize, "a state never started"
+  when withCtx:
+    # dictSearch reads ctx's positions as positions in src.
+    doAssert ctx[].endIdx - ctx[].base == s.lowLimit - s.base,
+      "a history not right after the dictionary"
   readers(src, dict, ext, fast)
   when fast:
     let dp = bytesOf(dst)
@@ -1056,6 +1066,14 @@ proc hcCompress*(
   ## Compresses `src[start ..< iend]`, which must follow the history of `s`
   ## (see hcStart, hcLinked, hcLoadHistory), into `dst`, at the level the
   ## history was started with. Returns the size, or 0 when it does not fit.
+  ##
+  ## Either way the block is now part of the history: a 0 leaves `s`
+  ## advanced (its tables and end) and `dst` partly written. The next block,
+  ## `src[iend ..]`, can follow as usual (linked frame blocks do, after
+  ## storing the failed one raw, which the decoder's history holds too). To
+  ## compress `src[start ..< iend]` again, first remake the state (hcStart,
+  ## hcLoadHistory) or put it back (hcCopyState, hcRestore): a retry on `s`
+  ## as it is fails an assertion.
   hcImpl(s, src, src, start, iend, dst, nil, ext = sgOne, withCtx = false, fast = fast)
 
 proc hcCompressCtx*(
@@ -1070,7 +1088,7 @@ proc hcCompressCtx*(
   ## state is `ctx`, searching that state after the block's own instead of
   ## copying it. The history of `s` must start right after the dictionary
   ## (hcStart). At lz4mid, `ctx` must be loaded with hash chains (see
-  ## Lz4fDictLevel).
+  ## Lz4fDictLevel). A 0 leaves `s` advanced, as in hcCompress.
   hcImpl(
     s,
     src,

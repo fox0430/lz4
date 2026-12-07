@@ -241,13 +241,13 @@ proc compressBlockInto*(
   of dmCtx, dmCopy:
     if not isHcLevel(level):
       # Search the dictionary's table instead of copying it.
-      loadDictTable(c.table, d, dictLen)
+      loadDict(c.table, d, dictLen, dkBlock)
       c.next16 = -1
       c.nextCtx = 0
       compressWithDict(c.table, src, d, dst, accelerationOf(level))
     else:
       c.join(d, src, 0)
-      c.hc[].hcLoadHistory(c.joined, 0, dictLen, level, apart = true)
+      loadDict(c.hc[], c.joined, dictLen, level)
       let size = c.hc[].hcCompress(c.joined, dictLen, c.joined.len, dst)
       c.dropJoined(src.len)
       size

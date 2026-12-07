@@ -530,13 +530,31 @@ type
     ## A dictionary indexed once for independent blocks at one level, which
     ## compressing only reads (see `compressAfterDict`): that of a BlockDict
     ## and that of a frame's independent blocks (or of its first linked ones,
-    ## see compressLinkedCtx).
-    len*: int ## the dictionary's length, at most 64 KiB (0: none)
-    level*: int
+    ## see compressLinkedCtx). Only `DictState()` (none) and
+    ## `initDictState` make one, so that its fields agree.
+    # Invariants: len == 0 <=> id == 0 <=> table and hc are both nil;
+    # 0 < len <= WindowSize => exactly one of them is set, as
+    # isHcLevel(level) says.
+    len: int
+    level: int
     kind: DictKind
-    id*: int ## unique to the dictionary (copies share it): see newDictId
+    id: int
     table: ref HashTable # fast levels: the positions of the dictionary
     hc: ref HcState # HC levels: the state of the dictionary
+
+func len*(d: DictState): int {.inline.} =
+  ## The dictionary's length, at most 64 KiB (0: none).
+  d.len
+
+func level*(d: DictState): int {.inline.} =
+  ## The level the dictionary was prepared for. The HC state inside may have
+  ## another one: frames index a dictionary for lz4mid at Lz4fDictLevel.
+  d.level
+
+func id*(d: DictState): int {.inline.} =
+  ## A number unique to the dictionary (copies share it), 0 for none: see
+  ## newDictId.
+  d.id
 
 func accelerationOf*(level: int): int =
   ## The acceleration of the fast compressor for a compression level:
@@ -996,6 +1014,8 @@ proc loadDictTable*(
   ## Clears `table` and records every third position of the dictionary
   ## `src[0 ..< dictLen]` (at most 64 KiB), with base dictBase(dictLen).
   ## With `every`, the positions left out then fill the entries still empty.
+  doAssert dictLen <= WindowSize and dictLen <= src.len,
+    "a dictionary longer than 64 KiB or than its buffer"
   when fast:
     let sp = bytesOf(src)
     template rd64(i: int): uint64 =
@@ -1024,6 +1044,19 @@ proc loadDictTable*(
       if p + 1 <= dictLen - 8:
         fill(p + 1)
       p += 3
+
+proc loadDict*(
+    table: var HashTable, buf: openArray[byte], dictLen: int, kind: DictKind
+) {.inline.} =
+  ## Indexes the dictionary `buf[0 ..< dictLen]` (at most 64 KiB) into
+  ## `table` as liblz4 does for `kind`: frames index every position, blocks
+  ## every third one.
+  loadDictTable(table, buf, dictLen, every = kind == dkFrame)
+
+proc loadDict*(s: var HcState, buf: openArray[byte], dictLen, level: int) {.inline.} =
+  ## Makes `s` the HC state at `level` of the dictionary `buf[0 ..< dictLen]`
+  ## (at most 64 KiB), from position 0 and apart from what follows it.
+  s.hcLoadHistory(buf, 0, dictLen, level, apart = true)
 
 type DictMode* = enum
   ## How a block after a dictionary is compressed. The prepared
@@ -1069,22 +1102,26 @@ proc newDictId(): int =
 
 proc initDictState*(dict: openArray[byte], level: int, kind: DictKind): DictState =
   ## Indexes all of `dict` (at most 64 KiB) for independent blocks at
-  ## `level`, as liblz4 does for `kind`.
+  ## `level`, as liblz4 does for `kind`. An empty `dict` gives a state
+  ## without a dictionary that still has `level`.
+  # Not cut to the last 64 KiB here: d.len would then differ from the length
+  # of the bytes the caller pairs with the state.
+  doAssert dict.len <= WindowSize, "a dictionary longer than 64 KiB"
   result = DictState(len: dict.len, level: level, kind: kind)
   if dict.len == 0:
     return
   result.id = newDictId()
   if isHcLevel(level):
-    # Hash chains, whose tables are the same at every level from 3 on.
+    # Hash chains, whose tables are the same at every level from 3 on. LZ4F
+    # indexes its dictionaries for lz4mid with them too.
     let loadLevel =
       if kind == dkFrame and not usesChains(level): Lz4fDictLevel else: level
     result.hc = newHcState()
-    result.hc[].hcLoadHistory(dict, 0, dict.len, loadLevel, apart = true)
+    loadDict(result.hc[], dict, dict.len, loadLevel)
     result.hc[].setDictId(result.id)
   else:
     new(result.table)
-    # Frames index every position, blocks every third one.
-    loadDictTable(result.table[], dict, dict.len, every = kind == dkFrame)
+    loadDict(result.table[], dict, dict.len, kind)
 
 proc compressAfterDict*(
     table: var HashTable,
@@ -1104,6 +1141,13 @@ proc compressAfterDict*(
   ## result. The fast compressor sets `table` and `nextCtx`. The HC
   ## compressor takes the dictionary in the same buffer only, and after a
   ## short block leaves a copy of the dictionary's state in `hc`.
+  doAssert d.len > 0, "no dictionary"
+  when inPlace:
+    doAssert src.len >= d.len, "a block before the end of its dictionary"
+  else:
+    # The positions come from dict.len: another length would make them point
+    # before the dictionary. Bytes of the same length are only compared.
+    doAssert dict.len == d.len, "a dictionary other than the state's"
   let n =
     when inPlace:
       src.len - d.len
@@ -1181,15 +1225,18 @@ proc compressLinkedCtx*(
     dst: var openArray[byte],
 ): int =
   ## A linked block of a frame, `src[start ..< iend]`, after the history of
-  ## `hc`, which starts right after the dictionary of `d`.
+  ## `hc`, which starts right after the dictionary of `d` (HC levels).
+  doAssert d.hc != nil, "not an HC dictionary state"
   hc.hcCompressCtx(src, start, iend, dst, d.hc[])
 
 proc copyDictTable*(table: var HashTable, d: DictState) =
   ## Sets `table` to the table of the dictionary of `d` (fast levels).
+  doAssert d.table != nil, "not a fast dictionary state"
   table = d.table[]
 
 proc copyDictHc*(s: var HcState, d: DictState, level: int) =
   ## Makes `s` a copy of the HC state of the dictionary of `d` for blocks at
-  ## `level`.
+  ## `level` (HC levels).
+  doAssert d.hc != nil, "not an HC dictionary state"
   hcCopyState(s, d.hc[])
   s.setLevel(level)
