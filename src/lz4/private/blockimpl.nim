@@ -523,6 +523,17 @@ type
     ## shorter than Limit64K. It has the same size in bytes, so one table
     ## can serve as either (see `as16`).
 
+  FastTable* = object
+    ## The fast compressor's hash table between blocks, with marks that say
+    ## what it holds, so that short blocks can reuse it without clearing it.
+    ## The procs that write the table keep the marks.
+    # Invariants (see marksHold): next16 == 0 => the table is clear;
+    # next16 > 0 => as a HashTable16, every entry is below next16;
+    # nextCtx > 0 => every entry is below nextCtx, and next16 == -1.
+    t: HashTable
+    next16: int # 0: clear; -1: something else; else the next 16-bit start
+    nextCtx: int # 0: something else (or clear); else the next dictCtx start
+
   DictKind* = enum
     ## The liblz4 API whose dictionary indexing to use: blocks and frames
     ## index dictionaries differently.
@@ -963,7 +974,7 @@ proc compressWithDictCtx*(
     fast = fast,
   )
 
-template as16*(t: var HashTable): var HashTable16 =
+template as16(t: var HashTable): var HashTable16 =
   ## The memory of a HashTable used as a HashTable16 (same size).
   cast[ptr HashTable16](t.addr)[]
 
@@ -976,30 +987,70 @@ const FastResetMax = 1024
   ## Independent blocks shorter than this reuse the 16-bit table without
   ## clearing it (see compressIndependent).
 
+proc clear(t: var FastTable) {.inline.} =
+  ## Clears the table unless its marks say it is clear already.
+  if t.next16 != 0:
+    zeroMem(t.t.addr, sizeof(t.t))
+    t.next16 = 0
+  t.nextCtx = 0
+
+proc startLinked*(t: var FastTable) =
+  ## Clears the table for the linked blocks of a new frame, whose positions
+  ## start at 0: those of earlier frames would be out of reach.
+  t.clear()
+
+proc writable*(t: var FastTable): var HashTable {.inline.} =
+  ## The table, for linked blocks and rebasing, which may write anything to
+  ## it: the marks say it holds something else from here on.
+  t.next16 = -1
+  t.nextCtx = 0
+  t.t
+
+proc marksHold*(t: FastTable): bool =
+  ## Whether the table holds what its marks say (see FastTable). Exported
+  ## for the tests.
+  let t16 = cast[ptr HashTable16](t.t.unsafeAddr)
+  result = t.nextCtx <= 0 or t.next16 == -1
+  if t.next16 == 0:
+    for v in t.t:
+      result = result and v == 0
+  elif t.next16 > 0:
+    for v in t16[]:
+      result = result and int(v) < t.next16
+  if t.nextCtx > 0:
+    for v in t.t:
+      result = result and int(v) < t.nextCtx
+
+proc isClear*(t: FastTable): bool =
+  ## Whether every entry of the table is 0, whatever its marks say.
+  ## Exported for the tests.
+  for v in t.t:
+    if v != 0:
+      return false
+  true
+
 proc compressIndependent*(
-    table: var HashTable,
-    next16: var int,
+    t: var FastTable,
     src: openArray[byte],
     start, iend: int,
     dst: var openArray[byte],
     acceleration: int,
 ): int =
   ## Compresses `src[start ..< iend]` as an independent block with the table
-  ## for that length (the 16-bit one below Limit64K, in the same memory).
-  ## `next16` says what the table holds: 0 when clear, -1 when it holds
-  ## something else, otherwise the 16-bit index the next block may start at.
-  ## A short block starts there instead of clearing the table.
+  ## for that length (the 16-bit one below Limit64K, in the same memory). A
+  ## short block starts where the one before ended (see next16) instead of
+  ## clearing the table. (A table that reuse finds holds no dictCtx input:
+  ## nextCtx is 0 already.)
   let n = iend - start
   if n < MinLength:
     # Stored as literals without touching the table.
-    return
-      compressGeneric(table.as16, src, start, iend, start, start, dst, acceleration)
+    return compressGeneric(t.t.as16, src, start, iend, start, start, dst, acceleration)
   if n < Limit64K:
-    let first = next16
+    let first = t.next16
     if first > 0 and n < FastResetMax and first + n < 0xFFFF:
-      next16 = first + n
+      t.next16 = first + n
       return compressGeneric(
-        table.as16,
+        t.t.as16,
         src,
         start,
         iend,
@@ -1009,34 +1060,33 @@ proc compressIndependent*(
         acceleration,
         reused = true,
       )
-    if first != 0:
-      zeroMem(table.addr, sizeof(table))
-    next16 = n
-    compressGeneric(table.as16, src, start, iend, start, start, dst, acceleration)
+    t.clear()
+    t.next16 = n
+    compressGeneric(t.t.as16, src, start, iend, start, start, dst, acceleration)
   else:
-    if next16 != 0:
-      zeroMem(table.addr, sizeof(table))
-    next16 = -1
-    compressGeneric(table, src, start, iend, start, start, dst, acceleration)
+    t.clear()
+    t.next16 = -1
+    compressGeneric(t.t, src, start, iend, start, start, dst, acceleration)
 
-proc compressDictCtx*(
-    table: var HashTable,
-    nextCtx: var int,
+proc compressDictCtx(
+    t: var FastTable,
     dictTable: HashTable,
     src, dict: openArray[byte],
     dst: var openArray[byte],
     acceleration: int,
 ): int =
   ## `compressWithDictCtx` for an input of up to DictCtxMax bytes, reusing
-  ## `table` from one call to the next without clearing it. `nextCtx` says
-  ## what `table` holds: 0 when something else, otherwise the index the
-  ## next input may start at, all entries being below it.
-  var first = nextCtx
+  ## the table from one call to the next without clearing it: every entry
+  ## is below nextCtx, where the input starts.
+  var first = t.nextCtx
   if first == 0 or first > (1 shl 30) - src.len:
-    zeroMem(table.addr, sizeof(table))
+    # A clear table has all its entries (0) below 1 already.
+    if t.next16 != 0:
+      zeroMem(t.t.addr, sizeof(t.t))
     first = 1
-  nextCtx = first + src.len
-  compressWithDictCtx(table, first, dictTable, src, dict, dst, acceleration)
+  t.next16 = -1
+  t.nextCtx = first + src.len
+  compressWithDictCtx(t.t, first, dictTable, src, dict, dst, acceleration)
 
 proc loadDictTable*(
     table: var HashTable,
@@ -1087,6 +1137,12 @@ proc loadDict*(
   ## `table` as liblz4 does for `kind`: frames index every position, blocks
   ## every third one.
   loadDictTable(table, buf, dictLen, every = kind == dkFrame)
+
+proc loadDict*(
+    t: var FastTable, buf: openArray[byte], dictLen: int, kind: DictKind
+) {.inline.} =
+  ## The same into the table of a compressor.
+  loadDict(t.writable, buf, dictLen, kind)
 
 proc loadDict*(s: var HcState, buf: openArray[byte], dictLen, level: int) {.inline.} =
   ## Makes `s` the HC state at `level` of the dictionary `buf[0 ..< dictLen]`
@@ -1159,9 +1215,15 @@ proc initDictState*(dict: openArray[byte], level: int, kind: DictKind): DictStat
     new(result.table)
     loadDict(result.table[], dict, dict.len, kind)
 
+proc copyDictTable*(t: var FastTable, d: DictState) =
+  ## Sets the table to that of the dictionary of `d` (fast levels).
+  doAssert d.table != nil, "not a fast dictionary state"
+  t.t = d.table[]
+  t.next16 = -1
+  t.nextCtx = 0
+
 proc compressAfterDict*(
-    table: var HashTable,
-    nextCtx: var int,
+    t: var FastTable,
     hc: var HcBox,
     d: DictState,
     level: int,
@@ -1174,7 +1236,7 @@ proc compressAfterDict*(
   ## compressor. Without `inPlace`, the block is all of `src` and the
   ## dictionary is `dict`; with `inPlace`, the dictionary is
   ## `src[0 ..< d.len]` and the block the rest of `src`. Both give the same
-  ## result. The fast compressor sets `table` and `nextCtx`. The HC
+  ## result. The fast compressor uses the table `t`. The HC
   ## compressor takes the dictionary in the same buffer only, and after a
   ## short block leaves a copy of the dictionary's state in `hc`.
   doAssert d.len > 0, "no dictionary"
@@ -1206,7 +1268,7 @@ proc compressAfterDict*(
   case dictMode(level, n, d.kind)
   of dmLiterals:
     # No state to start or copy, no table to touch.
-    compressGeneric(table.as16, blockBytes, 0, n, 0, 0, dst, acceleration)
+    compressGeneric(t.t.as16, blockBytes, 0, n, 0, 0, dst, acceleration)
   of dmCtx:
     # A short block, searching the dictionary's state rather than copying it.
     if isHcLevel(level):
@@ -1217,9 +1279,7 @@ proc compressAfterDict*(
       else:
         raiseAssert "an HC block apart from its dictionary"
     else:
-      compressDictCtx(
-        table, nextCtx, d.table[], blockBytes, dictBytes, dst, acceleration
-      )
+      compressDictCtx(t, d.table[], blockBytes, dictBytes, dst, acceleration)
   of dmCopy:
     if isHcLevel(level):
       when inPlace:
@@ -1236,22 +1296,13 @@ proc compressAfterDict*(
       else:
         raiseAssert "an HC block apart from its dictionary"
     else:
-      table = d.table[]
-      nextCtx = 0
+      t.copyDictTable(d)
       when inPlace:
         compressGeneric(
-          table,
-          src,
-          d.len,
-          src.len,
-          0,
-          dictBase(d.len),
-          dst,
-          acceleration,
-          split = true,
+          t.t, src, d.len, src.len, 0, dictBase(d.len), dst, acceleration, split = true
         )
       else:
-        compressWithDict(table, src, dict, dst, acceleration)
+        compressWithDict(t.t, src, dict, dst, acceleration)
 
 proc compressLinkedCtx*(
     hc: var HcState,
@@ -1264,11 +1315,6 @@ proc compressLinkedCtx*(
   ## `hc`, which starts right after the dictionary of `d` (HC levels).
   doAssert d.hc != nil, "not an HC dictionary state"
   hc.hcCompressCtx(src, start, iend, dst, d.hc[])
-
-proc copyDictTable*(table: var HashTable, d: DictState) =
-  ## Sets `table` to the table of the dictionary of `d` (fast levels).
-  doAssert d.table != nil, "not a fast dictionary state"
-  table = d.table[]
 
 proc copyDictHc*(s: var HcState, d: DictState, level: int) =
   ## Makes `s` a copy of the HC state of the dictionary of `d` for blocks at

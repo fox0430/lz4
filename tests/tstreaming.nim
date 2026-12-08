@@ -4,7 +4,7 @@ import std/[importutils, unittest]
 import lz4
 from lz4/private/xxhash32 import xxh32
 from lz4/private/common import readLE32
-from lz4/private/frameimpl import data, id, ownTables, tableMarksHold
+from lz4/private/frameimpl import data, id, ownTables, tableIsClear, tableMarksHold
 import datagen, blockutil, fuzzutil, errorcheck
 
 proc ownTables(a, b: FrameDict): bool =
@@ -1189,11 +1189,15 @@ suite "streaming with high compression and dictionaries":
             check o0 == compressFrame(b, opts)
 
 suite "reusing a FrameEncoder":
-  proc tableMarksHold(e: FrameEncoder, started: bool): bool =
-    ## Whether the fast table of `e` holds what its marks say (see
-    ## frameimpl.tableMarksHold).
+  proc tableMarksHold(e: FrameEncoder): bool =
+    ## Whether the fast table of `e` holds what its marks say.
     privateAccess(FrameEncoder)
-    e.comp.tableMarksHold(started)
+    e.comp.tableMarksHold
+
+  proc tableIsClear(e: FrameEncoder): bool =
+    ## Whether every entry of the fast table of `e` is 0.
+    privateAccess(FrameEncoder)
+    e.comp.tableIsClear
 
   type
     DictUse = enum
@@ -1376,13 +1380,17 @@ suite "reusing a FrameEncoder":
           checkpoint $k1 & " then " & $k2
           check e.reused(d, k.use, src, optsOf(k)) == oneShot[n]
           s.resetWith(d, k.use, optsOf(k))
-          check e.tableMarksHold(started = false)
-          check s.tableMarksHold(started = true)
+          check e.tableMarksHold
+          check s.tableMarksHold
+          if k.level == 0 and not k.indep and k.use == duNone:
+            # A fast linked frame starts with a clear table, whatever the
+            # previous frame left in it.
+            check s.tableIsClear
           var o: seq[byte]
           s.write(src, o)
           s.finish(o)
           check o == streamed[n]
-          check s.tableMarksHold(started = false)
+          check s.tableMarksHold
 
   test "strings":
     let s = toString(textLike(5000, 305))
