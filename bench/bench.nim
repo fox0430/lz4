@@ -20,7 +20,8 @@
 ## test dependencies.
 
 import std/[monotimes, os, strformat, strutils, times]
-import lz4, lz4/private/xxhash32
+import lz4
+from lz4/private/xxhash32 import xxh32
 from lz4/private/common import MaxInputSize
 import clz4, datagen
 

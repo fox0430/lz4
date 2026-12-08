@@ -1,7 +1,8 @@
 ## Cross-checks against the lz4 command line tool.
 
 import std/[os, osproc, strutils, tempfiles, unittest]
-import lz4, lz4/private/xxhash32
+import lz4
+from lz4/private/xxhash32 import xxh32
 import blockutil, datagen, fuzzutil
 
 let lz4Exe = findExe("lz4")

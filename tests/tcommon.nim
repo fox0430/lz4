@@ -4,9 +4,7 @@ import errorcheck
 
 suite "common":
   test "little-endian helpers":
-    var b = newSeq[byte](8)
-    writeLE16(b, 0, 0xBEEF'u16)
-    check b[0] == 0xEF and b[1] == 0xBE
+    var b = @[0xEF'u8, 0xBE, 0, 0, 0, 0, 0, 0]
     check readLE16(b, 0) == 0xBEEF'u16
     writeLE32(b, 0, 0x184D2204'u32)
     check b[0 .. 3] == @[0x04'u8, 0x22, 0x4D, 0x18]

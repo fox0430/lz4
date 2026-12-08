@@ -1,10 +1,37 @@
 ## Streaming compression and decompression.
 
 import std/[importutils, unittest]
-import lz4, lz4/private/xxhash32
+import lz4
+from lz4/private/xxhash32 import xxh32
 from lz4/private/common import readLE32
-from lz4/private/frameimpl import FrameCompressor
+from lz4/private/frameimpl import data, id, ownTables, tableMarksHold
 import datagen, blockutil, fuzzutil, errorcheck
+
+proc ownTables(a, b: FrameDict): bool =
+  ## Whether `a` and `b` have the same kinds of tables, none of them shared.
+  privateAccess(FrameDict)
+  if a.p == nil or b.p == nil:
+    a.p == b.p
+  else:
+    a.p != b.p and ownTables(a.p[], b.p[])
+
+when compileOption("threads") and not defined(gcRefc):
+  import std/typedthreads
+
+  type CopyJob = object
+    dict: ptr FrameDict
+    data: ptr seq[byte]
+    opts: FrameOptions
+    own: bool # every copy had tables of its own
+    output: seq[byte]
+
+  proc compressWithCopies(job: ptr CopyJob) {.thread.} =
+    ## Compresses `job.data` with copies of `job.dict` made and dropped here.
+    job.own = true
+    for round in 0 ..< 10:
+      let d = job.dict[]
+      job.own = job.own and ownTables(d, job.dict[])
+      job.output = compressFrame(job.data[], d, job.opts)
 
 proc encodeInChunks(
     data: openArray[byte],
@@ -1075,6 +1102,53 @@ suite "streaming with high compression and dictionaries":
         e2.finish(c2)
         check c2 == compressFrame(data, dict, opts)
 
+  test "a copy of a FrameDict has tables of its own":
+    # And gives the same frames, also once the original is gone: a copy can
+    # serve another thread.
+    privateAccess(FrameDict)
+    let data = textLike(100_000, 375)
+    for dictLen in [0, 30_000]:
+      let dict = textLike(dictLen, 376)
+      var orig = initFrameDict(dict)
+      let a = orig
+      var b = initFrameDict(textLike(1000, 377))
+      b = orig # over tables of its own
+      let (c, _) = (orig, 0)
+      let all = @[orig]
+      let d = all[0]
+      var e = orig
+      let alias = addr e
+      e = alias[] # onto itself
+      for x in [a.addr, b.addr, c.addr, d.addr, e.addr]:
+        check ownTables(x[], orig)
+        if dictLen > 0:
+          check x[].p[].id == orig.p[].id and x[].p[].data == orig.p[].data
+      orig = FrameDict()
+      for x in [a, b, c, d, e]:
+        for level in [0, 2, 9]:
+          for indep in [true, false]:
+            let opts = FrameOptions(level: level, blockIndependent: indep)
+            check compressFrame(data, x, opts) == compressFrame(data, dict, opts)
+
+  when compileOption("threads") and not defined(gcRefc):
+    test "copies of a FrameDict compress in several threads":
+      # The copies used to share the tables through non-atomic refs, which
+      # ThreadSanitizer reported as races; here only the frames are checked.
+      let data = textLike(100_000, 378)
+      var fd = initFrameDict(textLike(30_000, 379))
+      for level in [0, 9]:
+        let opts = FrameOptions(level: level)
+        let want = compressFrame(data, fd, opts)
+        var jobs: array[4, CopyJob]
+        var threads: array[4, Thread[ptr CopyJob]]
+        for i in 0 ..< jobs.len:
+          jobs[i] = CopyJob(dict: fd.addr, data: data.unsafeAddr, opts: opts)
+          createThread(threads[i], compressWithCopies, jobs[i].addr)
+        joinThreads(threads)
+        for job in jobs:
+          check job.own
+          check job.output == want
+
   test "a copy of an encoder continues the frame on its own":
     # The copies used to share the HC state, and then wrote corrupt frames.
     let dict = textLike(80_000, 189)
@@ -1117,26 +1191,9 @@ suite "streaming with high compression and dictionaries":
 suite "reusing a FrameEncoder":
   proc tableMarksHold(e: FrameEncoder, started: bool): bool =
     ## Whether the fast table of `e` holds what its marks say (see
-    ## FrameCompressor): next16 is 0 only for a clear table, otherwise above
-    ## its 16-bit entries; nextCtx is 0 or above its entries. With
-    ## `started`, a linked frame at a fast level has just started, with a
-    ## clear table.
+    ## frameimpl.tableMarksHold).
     privateAccess(FrameEncoder)
-    privateAccess(FrameCompressor)
-    let c = e.comp.addr
-    let t32 = cast[ptr UncheckedArray[uint32]](c.table.addr)
-    let t16 = cast[ptr UncheckedArray[uint16]](c.table.addr)
-    let n32 = sizeof(c.table) div 4
-    result = true
-    if c.next16 == 0 or started and c.linked and c.level < 2:
-      for i in 0 ..< n32:
-        result = result and t32[i] == 0
-    elif c.next16 > 0:
-      for i in 0 ..< 2 * n32:
-        result = result and int(t16[i]) < c.next16
-    if c.nextCtx > 0:
-      for i in 0 ..< n32:
-        result = result and int(t32[i]) < c.nextCtx
+    e.comp.tableMarksHold(started)
 
   type
     DictUse = enum

@@ -23,8 +23,10 @@ type
   BlockDict* = object
     ## A dictionary prepared once for compressing many blocks at one level
     ## (see `initBlockDict`). `compressBlockInto` only reads it, so one
-    ## BlockDict can serve several compressors in several threads. Share it
-    ## rather than copies: copies share tables through non-atomic refs.
+    ## BlockDict can serve several compressors in several threads. Copies
+    ## have tables of their own (16 KiB at the fast levels, 256 KiB at the
+    ## HC ones): share one to save memory, or give each thread a copy. With
+    ## `--mm:refc`, make the copy in the thread that uses it.
     data: seq[byte] # the last 64 KiB of the dictionary
     state: DictState
 

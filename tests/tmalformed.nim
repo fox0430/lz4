@@ -1,7 +1,8 @@
 ## Hand-made invalid inputs, and the error kind each one must raise.
 
 import std/[strutils, unittest]
-import lz4, lz4/private/xxhash32
+import lz4
+from lz4/private/xxhash32 import xxh32
 import datagen, blockutil, errorcheck
 
 proc blockOf(parts: varargs[seq[byte]]): seq[byte] =

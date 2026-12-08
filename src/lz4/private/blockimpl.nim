@@ -1,6 +1,9 @@
 ## Internal module, not part of the API: the block decoder and the fast
 ## compressor, for the blocks of `lz4/blocks` and the frames.
 ##
+## Its exports are for the other modules and the tests; those only for the
+## tests say "Exported for the tests".
+##
 ## The decoder checks every read and write explicitly, so it stays memory
 ## safe with -d:danger. The compressor is a port of lz4.c (see the license
 ## notice below) and also checks every write against the destination.
@@ -530,8 +533,8 @@ type
     ## A dictionary indexed once for independent blocks at one level, which
     ## compressing only reads (see `compressAfterDict`): that of a BlockDict
     ## and that of a frame's independent blocks (or of its first linked ones,
-    ## see compressLinkedCtx). Only `DictState()` (none) and
-    ## `initDictState` make one, so that its fields agree.
+    ## see compressLinkedCtx). Only `DictState()` (none), `initDictState`
+    ## and copies of one make one, so that its fields agree.
     # Invariants: len == 0 <=> id == 0 <=> table and hc are both nil;
     # 0 < len <= WindowSize => exactly one of them is set, as
     # isHcLevel(level) says.
@@ -541,6 +544,36 @@ type
     id: int
     table: ref HashTable # fast levels: the positions of the dictionary
     hc: ref HcState # HC levels: the state of the dictionary
+
+proc `=copy`*(dst: var DictState, src: DictState) =
+  ## A copy has tables of its own, so that copies can be used in different
+  ## threads. It keeps the id, as its tables hold the same. Tables `dst`
+  ## already has of the same kind are written over rather than made again.
+  if dst.table != src.table or dst.hc != src.hc:
+    # Not the same state, nor both empty. (Not told by address: a parameter
+    # may be passed as a copy.)
+    if src.table == nil:
+      dst.table = nil
+    else:
+      if dst.table == nil or dst.table == src.table:
+        new(dst.table)
+      dst.table[] = src.table[]
+    if src.hc == nil:
+      dst.hc = nil
+    else:
+      if dst.hc == nil or dst.hc == src.hc:
+        dst.hc = newHcState()
+      hcCopyState(dst.hc[], src.hc[])
+  dst.len = src.len
+  dst.level = src.level
+  dst.kind = src.kind
+  dst.id = src.id
+
+func ownTables*(a, b: DictState): bool =
+  ## Whether `a` and `b` have the same kinds of tables, none of them shared,
+  ## as copies do. Exported for the tests.
+  (a.table == nil) == (b.table == nil) and (a.hc == nil) == (b.hc == nil) and
+    (a.table == nil or a.table != b.table) and (a.hc == nil or a.hc != b.hc)
 
 func len*(d: DictState): int {.inline.} =
   ## The dictionary's length, at most 64 KiB (0: none).
@@ -571,7 +604,7 @@ template div255(n: int): int =
   # n div 255 for 0 <= n < 2^32, in 32-bit unsigned arithmetic.
   int(uint32(n) div 255)
 
-template hash5*(v: uint64): int =
+template hash5(v: uint64): int =
   ## The 5-byte hash of the 32-bit table.
   int(((v shl 24) * 889523592379'u64) shr (64 - HashLog))
 
@@ -911,7 +944,7 @@ proc compressWithDictCtx*(
   ## making that copy: `table` only gets the positions of `src`, stored from
   ## `first` on, and older entries are looked up in `dictTable`. Every entry
   ## of `table` must be below `first` (> 0), and `first + src.len` must fit
-  ## in 31 bits.
+  ## in 31 bits. Exported for the tests.
   compressImpl(
     table,
     src,
@@ -936,7 +969,8 @@ template as16*(t: var HashTable): var HashTable16 =
 
 const DictCtxMax* = 1024
   ## Inputs up to this long search a prepared dictionary's table rather than
-  ## a copy of it; longer ones are faster with the copy.
+  ## a copy of it; longer ones are faster with the copy. Exported for the
+  ## tests.
 
 const FastResetMax = 1024
   ## Independent blocks shorter than this reuse the 16-bit table without
@@ -1014,6 +1048,7 @@ proc loadDictTable*(
   ## Clears `table` and records every third position of the dictionary
   ## `src[0 ..< dictLen]` (at most 64 KiB), with base dictBase(dictLen).
   ## With `every`, the positions left out then fill the entries still empty.
+  ## Exported for the tests (see loadDict).
   doAssert dictLen <= WindowSize and dictLen <= src.len,
     "a dictionary longer than 64 KiB or than its buffer"
   when fast:
@@ -1095,8 +1130,9 @@ const
 var lastDictId: int # see newDictId
 
 proc newDictId(): int =
-  ## A number no other dictionary state of the process has, so that a
-  ## compressor can tell whether it holds a copy of a dictionary's state.
+  ## A number that names the contents of one indexed dictionary: copies of
+  ## its state share it, other states of the process do not. A compressor
+  ## can so tell whether it holds a copy of a dictionary's state.
   # Atomic: dictionaries may be made in several threads at once.
   atomicInc(lastDictId)
 

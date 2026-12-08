@@ -1,8 +1,10 @@
 ## Internal module, not part of the API: frame headers, block compression
 ## and decoding for the frame encoder and decoder of `lz4/streaming`.
+##
+## Its exports are for the other modules and the tests; those only for the
+## tests say "Exported for the tests".
 
 import common, blockimpl, hc, xxhash32
-export blockimpl.id # PreparedDict.hc.id, for lz4/streaming
 
 const
   LegacyMaxStored* = LegacyBlockSize + LegacyBlockSize div 255 + 16
@@ -106,7 +108,7 @@ proc writeHeader*(
 
 # Block compression
 
-proc rebase*(table: var HashTable, base: var int, newBase: int) =
+proc rebase(table: var HashTable, base: var int, newBase: int) =
   ## Moves the base of `table` forward to `newBase`; older entries become
   ## 0, which points at `newBase`. Callers rebase only 64 KiB before the
   ## next block, so those entries stay out of reach as before.
@@ -122,17 +124,30 @@ proc rebase*(table: var HashTable, base: var int, newBase: int) =
 type PreparedDict* = object
   ## A frame dictionary indexed once for frames at every level (see
   ## FrameDict); compressors only read it.
-  data*: seq[byte] # the last 64 KiB of the dictionary
-  fast*: DictState # the fast levels: every position
-  hc*: DictState
+  data: seq[byte] # the last 64 KiB of the dictionary
+  fast: DictState # the fast levels: every position
+  hc: DictState
     ## the HC levels: loaded with hash chains, which the chain levels copy
     ## and lz4mid searches
+
+func data*(p: PreparedDict): lent seq[byte] {.inline.} =
+  ## The last 64 KiB of the dictionary, which the states index.
+  p.data
+
+func id*(p: PreparedDict): int {.inline.} =
+  ## A number unique to the dictionary (copies share it), 0 when it is empty.
+  p.hc.id
+
+func ownTables*(a, b: PreparedDict): bool =
+  ## Whether `a` and `b` have the same kinds of tables, none of them shared,
+  ## as copies do. Exported for the tests.
+  ownTables(a.fast, b.fast) and ownTables(a.hc, b.hc)
 
 type FrameCompressor* = object
   ## Compresses a frame's blocks. With a dictionary, independent blocks
   ## start from it and linked blocks have it as their first history. Its
   ## tables serve one frame after another (see init). A copy continues on
-  ## its own in the same thread, sharing prepared dictionary states.
+  ## its own in the same thread, sharing the prepared dictionary.
   linked: bool
   level: int
   accel: int
@@ -244,6 +259,23 @@ proc release*(c: var FrameCompressor) =
   c.dictCtx = DictState()
   c.prepared = nil
 
+proc tableMarksHold*(c: FrameCompressor, started: bool): bool =
+  ## Whether the fast table holds what `next16` and `nextCtx` say: next16 is
+  ## 0 only for a clear table, otherwise above its 16-bit entries; nextCtx
+  ## is 0 or above its entries. With `started`, a linked frame at a fast
+  ## level has just started, with a clear table. Exported for the tests.
+  let t16 = cast[ptr HashTable16](c.table.unsafeAddr)
+  result = true
+  if c.next16 == 0 or started and c.linked and not c.usesHc:
+    for v in c.table:
+      result = result and v == 0
+  elif c.next16 > 0:
+    for v in t16[]:
+      result = result and int(v) < c.next16
+  if c.nextCtx > 0:
+    for v in c.table:
+      result = result and int(v) < c.nextCtx
+
 proc moveHistory*(c: var FrameCompressor, n: int) =
   ## Moves the history's positions by -`n`: the buffer moved `n` bytes
   ## towards its start, or with `n < 0` the history goes on in the caller's
@@ -275,7 +307,7 @@ proc startAfterDict(c: var FrameCompressor, src: openArray[byte], start, iend: i
     c.ctxLeft = WindowSize
     c.linkedHc.hcStart(start, c.level)
 
-proc compressData*(
+proc compressData(
     c: var FrameCompressor,
     src: openArray[byte],
     start, iend: int,

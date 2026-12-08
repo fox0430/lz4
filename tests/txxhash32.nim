@@ -110,6 +110,18 @@ suite "XXH32":
         # digest does not change the state.
         check s.digest() == expected
 
+  test "the zero value is the state of seed 0":
+    # Also from 16 bytes on, where the accumulators come in.
+    for n in [0, 1, 15, 16, 17, 31, 32, 64, 100, 1000]:
+      let data = pattern(n)
+      var whole: Xxh32State
+      whole.update(data)
+      check whole.digest() == xxh32(data)
+      var bytes: Xxh32State
+      for i in 0 ..< n:
+        bytes.update(data.toOpenArray(i, i))
+      check bytes.digest() == xxh32(data)
+
   test "the safe and the fast versions agree":
     var r = initRng(42)
     for i in 0 ..< 2000:

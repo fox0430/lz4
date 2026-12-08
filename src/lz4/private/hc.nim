@@ -1,5 +1,8 @@
 ## Internal module, not part of the API.
 ##
+## Its exports are for the other modules and the tests; those only for the
+## tests say "Exported for the tests".
+##
 ## High compression (levels 2 to 12): a port of lz4hc.c. Level 2 is lz4mid,
 ## levels 3 to 9 search hash chains, levels 10 to 12 use the optimal parser.
 ##
@@ -44,8 +47,8 @@ import std/bitops
 import common
 
 const
-  HcLevelMin* = 2 ## Levels below this use the fast compressor
-  HcLevelMax* = 12
+  HcLevelMin = 2 ## Levels below this use the fast compressor
+  HcLevelMax = 12
   HcHashLog = 15
   HcHashSize = 1 shl HcHashLog
   HcChainSize = 1 shl 16
@@ -146,15 +149,18 @@ func usesChains*(level: int): bool =
   paramsOf(level).strategy != hsMid
 
 func base*(s: HcState): int =
-  ## The index of position 0 of the current buffer.
+  ## The index of position 0 of the current buffer. Exported for the tests.
   s.base
 
 proc hcCopyState*(dst: var HcState, src: HcState) =
   ## dst = src, without copying the chain table when the level does not use
-  ## it (lz4mid).
+  ## it (lz4mid). Chains `dst` had from another level are cleared, so that
+  ## none of an earlier history stay behind (a new state has none).
   dst.hashTable = src.hashTable
   if usesChains(src.level):
     dst.chainTable = src.chainTable
+  elif isHcLevel(dst.level) and usesChains(dst.level):
+    zeroMem(dst.chainTable.addr, sizeof(dst.chainTable))
   dst.level = src.level
   dst.base = src.base
   dst.lowLimit = src.lowLimit
@@ -163,9 +169,18 @@ proc hcCopyState*(dst: var HcState, src: HcState) =
   dst.endIdx = src.endIdx
   dst.dictId = src.dictId
 
+func sameState*(a, b: HcState): bool =
+  ## Whether `a` and `b` have the same tables and positions: what
+  ## hcCopyState copies. Exported for the tests.
+  a.hashTable == b.hashTable and
+    (not usesChains(a.level) or a.chainTable == b.chainTable) and a.level == b.level and
+    a.base == b.base and a.lowLimit == b.lowLimit and a.dictLimit == b.dictLimit and
+    a.nextToUpdate == b.nextToUpdate and a.endIdx == b.endIdx and a.dictId == b.dictId
+
 proc setLevel*(s: var HcState, level: int) =
   ## Compresses the next blocks of `s` at `level`, with the tables made at
   ## the level of `s`: from level 3 on, every level makes the same chains.
+  doAssert isHcLevel(level), "not an HC level"
   doAssert usesChains(level) == usesChains(s.level), "tables of another search"
   s.level = level
 
@@ -192,7 +207,7 @@ proc `=copy`*(dst: var HcBox, src: HcBox) =
 
 proc newHcBox*(carried: bool): HcBox =
   ## A box holding a fresh state; `carried` when the state carries data from
-  ## one use to the next.
+  ## one use to the next. Exported for the tests.
   HcBox(p: newHcState(), carried: carried)
 
 proc setCarried*(b: var HcBox, carried: bool) =
@@ -219,6 +234,7 @@ proc hcStart*(s: var HcState, startPos, level: int) =
   ## Starts a new history at `startPos` at `level`. Indexes go on 64 KiB past
   ## the previous history, so its entries are out of reach; the tables are
   ## cleared only when indexes grow too large.
+  doAssert isHcLevel(level), "not an HC level"
   s.level = level
   s.dictId = 0
   var start = s.endIdx
@@ -1171,8 +1187,9 @@ func dictId*(s: HcState): int =
 
 proc setDictId*(s: var HcState, id: int) =
   ## Marks `s`, just loaded with a dictionary (hcLoadHistory), as the state
-  ## of the dictionary `id` (not 0), so that copies of it can be told apart
-  ## (see hcRestore).
+  ## of the dictionary `id` (not 0), which copies of it keep, so that a
+  ## state holding the dictionary unchanged can be recognized (see
+  ## hcRestore).
   s.dictId = id
 
 proc hcRestore*(

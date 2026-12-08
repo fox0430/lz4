@@ -1,7 +1,8 @@
 ## Frame format: one-shot compression and decompression.
 
 import std/[os, strutils, unittest]
-import lz4, lz4/private/xxhash32
+import lz4
+from lz4/private/xxhash32 import xxh32
 from lz4/private/common import LegacyBlockSize, readLE32
 import datagen, blockutil, errorcheck
 

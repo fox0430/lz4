@@ -1,7 +1,7 @@
 ## Random valid blocks and input mutations, shared by the tests that fuzz
 ## the decoders and by the harnesses in fuzz/.
 
-import std/[importutils, sequtils, streams]
+import std/[sequtils, streams]
 import lz4, lz4/streamio, lz4/private/[blockimpl, common, hc]
 import datagen, blockutil
 
@@ -642,14 +642,6 @@ proc checkSafeFastHCDictCtx*(data: openArray[byte], dictLen, cap, level: int) =
     doAssert decompressBlock(
       a.toOpenArray(0, na - 1), src.toOpenArray(0, dictLen - 1), src.len - dictLen
     ) == src[dictLen ..< src.len], "round trip failed (dictCtx)"
-
-proc sameState(a, b: HcState): bool =
-  ## Whether the tables and positions of `a` and `b` are the same.
-  privateAccess(HcState)
-  a.hashTable == b.hashTable and
-    (not usesChains(a.level) or a.chainTable == b.chainTable) and a.level == b.level and
-    a.base == b.base and a.lowLimit == b.lowLimit and a.dictLimit == b.dictLimit and
-    a.nextToUpdate == b.nextToUpdate and a.endIdx == b.endIdx and a.dictId == b.dictId
 
 proc checkHcRestore*(src: openArray[byte], h, cap, level: int, fast: static bool) =
   ## A block compressed after the history `src[0 ..< h]` (as a dictionary

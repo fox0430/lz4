@@ -1,7 +1,8 @@
 ## Cross-checks against liblz4 (through tests/clz4.nim).
 
 import std/[os, sequtils, unittest]
-import lz4, lz4/private/blockimpl
+import lz4
+from lz4/private/blockimpl import accelerationOf
 import blockutil, clz4, datagen, fuzzutil, libdiff
 
 const expectedVersion = 11000 # 1.10.0
