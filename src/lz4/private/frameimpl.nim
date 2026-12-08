@@ -151,9 +151,7 @@ type FrameCompressor* = object
   linked: bool
   level: int
   accel: int
-  table: HashTable
-  next16: int ## see compressIndependent: 0 only while the table is clear
-  nextCtx: int ## fast, independent with a dictionary: see compressDictCtx
+  table: FastTable
   base: int # fast, linked: table positions are from here
   afterDict: int # linked: the dictionary's length, until the first block
   hc: HcBox
@@ -193,11 +191,7 @@ proc init*(c: var FrameCompressor, level: int, linked: bool) =
     if linked:
       c.hc[].hcStart(0, level)
   elif linked:
-    # Positions start at 0: those of earlier frames would be out of reach.
-    if c.next16 != 0:
-      zeroMem(c.table.addr, sizeof(c.table))
-    c.next16 = -1
-    c.nextCtx = 0
+    c.table.startLinked()
 
 proc setDictionary*(c: var FrameCompressor, buf: openArray[byte], dictLen: int) =
   ## Uses `buf[0 ..< dictLen]` (at most 64 KiB) as the dictionary of a new
@@ -213,10 +207,6 @@ proc setDictionary*(c: var FrameCompressor, buf: openArray[byte], dictLen: int) 
   elif dictLen > 0:
     # Independent blocks start each from the dictionary's state.
     c.dict = initDictState(buf.toOpenArray(0, dictLen - 1), c.level, dkFrame)
-    if not c.usesHc and c.nextCtx == 0 and c.next16 == 0:
-      # A clear table: every entry (0) is below 1, so short blocks start
-      # there without clearing it again.
-      c.nextCtx = 1
 
 proc initPreparedDict*(dict: openArray[byte]): PreparedDict =
   ## Indexes the last 64 KiB of `dict` for both compressors (no table when
@@ -241,15 +231,12 @@ proc usePrepared*(c: var FrameCompressor, p: ptr PreparedDict) =
     if not c.usesHc:
       copyDictTable(c.table, p.fast)
       c.base = dictBase(p.data.len)
-  elif not c.usesHc and c.nextCtx == 0 and c.next16 == 0:
-    # See setDictionary.
-    c.nextCtx = 1
 
 proc prepareLinked*(c: var FrameCompressor, start, iend: int) =
   ## Keeps the fast table's positions in 32 bits on very large one-shot
   ## linked frames by moving its base forward.
   if not c.usesHc and iend - c.base > RebaseLimit:
-    rebase(c.table, c.base, start - WindowSize)
+    rebase(c.table.writable, c.base, start - WindowSize)
 
 proc release*(c: var FrameCompressor) =
   ## Frees the dictionary states (and forgets a prepared one) once no block
@@ -259,22 +246,13 @@ proc release*(c: var FrameCompressor) =
   c.dictCtx = DictState()
   c.prepared = nil
 
-proc tableMarksHold*(c: FrameCompressor, started: bool): bool =
-  ## Whether the fast table holds what `next16` and `nextCtx` say: next16 is
-  ## 0 only for a clear table, otherwise above its 16-bit entries; nextCtx
-  ## is 0 or above its entries. With `started`, a linked frame at a fast
-  ## level has just started, with a clear table. Exported for the tests.
-  let t16 = cast[ptr HashTable16](c.table.unsafeAddr)
-  result = true
-  if c.next16 == 0 or started and c.linked and not c.usesHc:
-    for v in c.table:
-      result = result and v == 0
-  elif c.next16 > 0:
-    for v in t16[]:
-      result = result and int(v) < c.next16
-  if c.nextCtx > 0:
-    for v in c.table:
-      result = result and int(v) < c.nextCtx
+func tableMarksHold*(c: FrameCompressor): bool =
+  ## Whether the fast table holds what its marks say. Exported for the tests.
+  c.table.marksHold
+
+func tableIsClear*(c: FrameCompressor): bool =
+  ## Whether every entry of the fast table is 0. Exported for the tests.
+  c.table.isClear
 
 proc moveHistory*(c: var FrameCompressor, n: int) =
   ## Moves the history's positions by -`n`: the buffer moved `n` bytes
@@ -287,7 +265,7 @@ proc moveHistory*(c: var FrameCompressor, n: int) =
   elif c.base >= n:
     c.base -= n
   else:
-    rebase(c.table, c.base, n)
+    rebase(c.table.writable, c.base, n)
     c.base = 0
 
 proc startAfterDict(c: var FrameCompressor, src: openArray[byte], start, iend: int) =
@@ -327,7 +305,6 @@ proc compressData(
       doAssert start == p.data.len, "a block not right after its dictionary"
       compressAfterDict(
         c.table,
-        c.nextCtx,
         c.hc,
         p.hc,
         c.level,
@@ -338,11 +315,8 @@ proc compressData(
       )
     else:
       # The dictionary where it is: the block need not follow a copy.
-      if iend - start >= MinLength:
-        c.next16 = -1 # compressAfterDict writes the table
       compressAfterDict(
         c.table,
-        c.nextCtx,
         c.hc,
         p.fast,
         c.level,
@@ -355,11 +329,8 @@ proc compressData(
     # Like compressBlock with a BlockDict: the dictionary precedes the block
     # in the same buffer.
     doAssert start == c.dict.len, "a block not right after its dictionary"
-    if not c.usesHc and iend - start >= MinLength:
-      c.next16 = -1 # compressAfterDict writes the table
     compressAfterDict(
       c.table,
-      c.nextCtx,
       c.hc,
       c.dict,
       c.level,
@@ -389,13 +360,13 @@ proc compressData(
   elif c.linked:
     if firstAfterDict:
       # LZ4F compresses it as after an external dictionary.
-      compressGeneric(c.table, src, start, iend, 0, c.base, dst, c.accel, split = true)
+      compressGeneric(
+        c.table.writable, src, start, iend, 0, c.base, dst, c.accel, split = true
+      )
     else:
-      compressGeneric(c.table, src, start, iend, 0, c.base, dst, c.accel)
+      compressGeneric(c.table.writable, src, start, iend, 0, c.base, dst, c.accel)
   else:
-    if iend - start >= MinLength:
-      c.nextCtx = 0 # compressIndependent writes the table
-    compressIndependent(c.table, c.next16, src, start, iend, dst, c.accel)
+    compressIndependent(c.table, src, start, iend, dst, c.accel)
 
 proc writeBlock*(
     dst: var openArray[byte],

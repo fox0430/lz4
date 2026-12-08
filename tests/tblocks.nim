@@ -799,6 +799,49 @@ suite "block compression with a dictionary":
     want.setLen(fresh.compressBlockInto(small, bd, want))
     check dst[0 ..< n] == want
 
+  test "a BlockCompressor reused in every way gives the blocks of a new one":
+    # The fast table carries marks of what it holds, which let short blocks
+    # skip clearing it. Every way of compressing must leave them right.
+    privateAccess(BlockCompressor)
+    let dict = textLike(30_000, 45)
+    let bds = [initBlockDict(dict, 0), initBlockDict(dict, -3)]
+    var r = initRng(46)
+    var c: BlockCompressor
+    check c.table.marksHold
+    for i in 0 ..< 300:
+      let size = [0, 5, MinLength, 200, DictCtxMax, 3000, 70_000][r.below(7)]
+      # Some of the dictionary, then new text: matches into the dictionary.
+      let src = block:
+        let data = dict[r.below(dict.len - 100) ..< dict.len] & textLike(size, r.next())
+        data[0 ..< size]
+      var dst = newSeq[byte](compressBound(src.len))
+      var fresh: BlockCompressor
+      var want = newSeq[byte](compressBound(src.len))
+      let way = r.below(4)
+      checkpoint $i & ": way " & $way & ", " & $size & " bytes"
+      let (n, m) =
+        case way
+        of 0:
+          let level = [0, -3][r.below(2)]
+          (
+            c.compressBlockInto(src, dst, level),
+            fresh.compressBlockInto(src, want, level),
+          )
+        of 1:
+          let level = [0, -3][r.below(2)]
+          (
+            c.compressBlockInto(src, dict, dst, level),
+            fresh.compressBlockInto(src, dict, want, level),
+          )
+        of 2:
+          let bd = bds[r.below(2)]
+          (c.compressBlockInto(src, bd, dst), fresh.compressBlockInto(src, bd, want))
+        else:
+          # The HC levels leave the fast table alone.
+          (c.compressBlockInto(src, dst, 9), fresh.compressBlockInto(src, want, 9))
+      check dst[0 ..< n] == want[0 ..< m]
+      check c.table.marksHold
+
   test "fast and HC round trips":
     var r = initRng(151)
     for i in 0 ..< 200:
@@ -942,7 +985,7 @@ suite "dictionary state contracts":
       let dict = textLike(20_000, 151)
       let data = textLike(3000, 152)
       let src = dict & data
-      var table: HashTable
+      var table: FastTable
       var s = newHcState()
       var dst = newSeq[byte](compressBound(data.len))
       for d in [DictState(), initDictState(dict, 9, dkBlock)]:
@@ -970,19 +1013,15 @@ suite "dictionary state contracts":
       ]:
         let d = initDictState([], level, kind)
         let data = textLike(n, uint64(160 + n))
-        var table: HashTable
-        var nextCtx = 0
+        var table: FastTable
         var hc = newHcBox(carried = false)
         var dst = newSeq[byte](compressBound(n))
         expectAssert "no dictionary":
-          discard compressAfterDict(
-            table, nextCtx, hc, d, level, data, [], dst, inPlace = true
-          )
+          discard compressAfterDict(table, hc, d, level, data, [], dst, inPlace = true)
         if not isHcLevel(level):
           expectAssert "no dictionary":
-            discard compressAfterDict(
-              table, nextCtx, hc, d, level, data, [], dst, inPlace = false
-            )
+            discard
+              compressAfterDict(table, hc, d, level, data, [], dst, inPlace = false)
 
     test "compressAfterDict needs the bytes of the state's dictionary":
       # Positions come from the length of the bytes given: a shorter tail
@@ -992,15 +1031,13 @@ suite "dictionary state contracts":
         let d = initDictState(dict, 0, kind)
         for n in [DictCtxMax, 3000]: # ctx, copy
           let data = textLike(n, uint64(171 + n))
-          var table: HashTable
-          var nextCtx = 0
+          var table: FastTable
           var hc = newHcBox(carried = false)
           var dst = newSeq[byte](compressBound(n))
           for tail in [100, 5000, 59_000]:
             expectAssert "a dictionary other than the state's":
               discard compressAfterDict(
                 table,
-                nextCtx,
                 hc,
                 d,
                 0,
@@ -1011,21 +1048,12 @@ suite "dictionary state contracts":
               )
       for level in [0, 9]:
         let d = initDictState(dict, level, dkBlock)
-        var table: HashTable
-        var nextCtx = 0
+        var table: FastTable
         var hc = newHcBox(carried = false)
         var dst = newSeq[byte](1000)
         expectAssert "a block before the end of its dictionary":
           discard compressAfterDict(
-            table,
-            nextCtx,
-            hc,
-            d,
-            level,
-            dict.toOpenArray(0, 999),
-            [],
-            dst,
-            inPlace = true,
+            table, hc, d, level, dict.toOpenArray(0, 999), [], dst, inPlace = true
           )
 
     test "hcCompress does not compress a block twice on one state":

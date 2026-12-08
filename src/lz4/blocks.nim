@@ -13,9 +13,7 @@ type
     ## calls. No data is carried over: every call gives the block that new
     ## tables would. Copies have tables of their own and can run in
     ## different threads.
-    table: HashTable
-    next16: int # see compressIndependent
-    nextCtx: int # see compressDictCtx
+    table: FastTable
     hc: HcBox # started again on every call, or holds a copy of a BlockDict's state
     joined: seq[byte] # HC levels: a dictionary, then the block (see join)
     joinedDict: int # the BlockDict `joined` starts with (its id), or 0
@@ -174,9 +172,7 @@ proc compressBlockInto*(
   if isHcLevel(level):
     c.hc[].hcStart(0, level)
     return c.hc[].hcCompress(src, 0, src.len, dst)
-  if src.len >= MinLength:
-    c.nextCtx = 0 # compressIndependent writes the table
-  compressIndependent(c.table, c.next16, src, 0, src.len, dst, accelerationOf(level))
+  compressIndependent(c.table, src, 0, src.len, dst, accelerationOf(level))
 
 proc compressBlockInto*(
     src: openArray[byte], dst: var openArray[byte], level = 0
@@ -239,14 +235,13 @@ proc compressBlockInto*(
 
   case dictMode(level, src.len, dkBlock)
   of dmLiterals:
-    compressGeneric(c.table.as16, src, 0, src.len, 0, 0, dst, accelerationOf(level))
+    # Literals only: the table stays as it is.
+    compressIndependent(c.table, src, 0, src.len, dst, accelerationOf(level))
   of dmCtx, dmCopy:
     if not isHcLevel(level):
       # Search the dictionary's table instead of copying it.
       loadDict(c.table, d, dictLen, dkBlock)
-      c.next16 = -1
-      c.nextCtx = 0
-      compressWithDict(c.table, src, d, dst, accelerationOf(level))
+      compressWithDict(c.table.writable, src, d, dst, accelerationOf(level))
     else:
       c.join(d, src, 0)
       loadDict(c.hc[], c.joined, dictLen, level)
@@ -279,30 +274,12 @@ proc compressBlockInto*(
   if hc and src.len >= MinLength:
     c.join(dict.data, src, dict.state.id)
     result = compressAfterDict(
-      c.table,
-      c.nextCtx,
-      c.hc,
-      dict.state,
-      dict.state.level,
-      c.joined,
-      [],
-      dst,
-      inPlace = true,
+      c.table, c.hc, dict.state, dict.state.level, c.joined, [], dst, inPlace = true
     )
     c.dropJoined(src.len)
     return
-  if not hc and src.len >= MinLength:
-    c.next16 = -1 # compressAfterDict writes the table
   compressAfterDict(
-    c.table,
-    c.nextCtx,
-    c.hc,
-    dict.state,
-    dict.state.level,
-    src,
-    dict.data,
-    dst,
-    inPlace = false,
+    c.table, c.hc, dict.state, dict.state.level, src, dict.data, dst, inPlace = false
   )
 
 proc compressBlockInto*(
