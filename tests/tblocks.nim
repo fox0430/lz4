@@ -556,6 +556,44 @@ suite "block decompression with a dictionary":
       check decompressBlockInto(blk, dict, dst) == expected.len
       check dst == expected
 
+  test "a dictionary may end right where dst starts":
+    # The blocks doc allows it: dst shares no bytes with the dictionary.
+    # Matches that start in the dictionary and go on in dst, as in the test
+    # above, but with both in one buffer.
+    let dict = toBytes("abcdefgh")
+    for (lits, offset, matchLen) in [("XY", 4, 10), ("", 8, 8), ("", 3, 20)]:
+      var blk = seqBytes(toBytes(lits), offset, matchLen)
+      blk.add seqBytes(toBytes("!"), 0, 0, last = true)
+      let full = expand(toBytes(lits), offset, matchLen, dict)
+      let expected = full[dict.len .. ^1] & toBytes("!")
+      var buf = dict & newSeq[byte](expected.len)
+      check decompressBlockInto(
+        blk, buf.toOpenArray(0, dict.high), buf.toOpenArray(dict.len, buf.high)
+      ) == expected.len
+      check buf[0 ..< dict.len] == dict
+      check buf[dict.len .. ^1] == expected
+
+    # Compressing too: the data starts with bytes of the dictionary, so the
+    # block refers into it.
+    let big = textLike(70_000, 5)
+    let data = big[60_000 ..< 65_000] & textLike(2000, 9)
+    var alone = newSeq[byte](compressBound(data.len))
+    alone.setLen(compressBlockInto(data, big, alone))
+    # Without the dictionary the copied 5000 bytes have nothing to refer to.
+    check alone.len + 1000 < compressBlock(data).len
+    var buf = big & newSeq[byte](compressBound(data.len))
+    let n = compressBlockInto(
+      data, buf.toOpenArray(0, big.high), buf.toOpenArray(big.len, buf.high)
+    )
+    check buf[0 ..< big.len] == big
+    check buf[big.len ..< big.len + n] == alone
+    # And back, into the same buffer right after the dictionary.
+    buf = big & newSeq[byte](data.len)
+    check decompressBlockInto(
+      alone, buf.toOpenArray(0, big.high), buf.toOpenArray(big.len, buf.high)
+    ) == data.len
+    check buf[big.len .. ^1] == data
+
   test "an offset out of range is ekMalformed even past the size limit":
     # 300 literals, then a match 301 bytes back: one byte before the data.
     # With a limit of 20 the first pass stops at the literals, so only the

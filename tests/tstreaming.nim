@@ -597,6 +597,51 @@ suite "FrameDecoder":
     check e.feed(normal.toOpenArray(0, 1), output) == 2
     check not e.frameInfo(info)
 
+  test "the README's recipe rejects a frame before any of its content":
+    # Call frameInfo after every feed: block and content checksums
+    # required, skippable frames accepted, legacy frames rejected.
+    proc firstRejected(input: openArray[byte], output: var seq[byte]): int =
+      ## The position of the frame the recipe rejects, -1 for none.
+      var d = initFrameDecoder(high(int64))
+      var pos = 0
+      while pos < input.len:
+        let before = output.len
+        let start = pos
+        pos += d.feed(input.toOpenArray(pos, input.high), output)
+        var info: FrameInfo
+        if d.frameInfo(info):
+          let ok =
+            case info.kind
+            of fkNormal:
+              info.blockChecksum and info.contentChecksum
+            of fkSkippable:
+              true
+            of fkLegacy:
+              false
+          if not ok:
+            # Stopped after the header: nothing of this frame was appended.
+            check output.len == before
+            return start
+      d.finish()
+      -1
+
+    let a = textLike(3000, 11)
+    let b = textLike(2000, 12)
+    let checked = compressFrame(a, FrameOptions(blockChecksum: true))
+    let skippable = le32(0x184D2A53'u32) & le32(3) & @[1'u8, 2, 3]
+    let noContent =
+      compressFrame(b, FrameOptions(blockChecksum: true, contentChecksum: false))
+    let noBlock = compressFrame(b)
+    let legacy = compressLegacyFrame(b)
+    var output: seq[byte]
+    check firstRejected(checked & skippable & checked, output) == -1
+    check output == a & a
+    for bad in [noContent, noBlock, legacy]:
+      output.setLen(0)
+      let input = checked & skippable & bad & checked
+      check firstRejected(input, output) == checked.len + skippable.len
+      check output == a
+
   test "the dictionary id can be checked before any content is decoded":
     let dictA = textLike(10_000, 96)
     let dictB = textLike(10_000, 97)

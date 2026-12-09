@@ -91,6 +91,10 @@ while pos < compressed.len:
 dec.finish()
 ```
 
+The input of `feed` and `write` must not be part of their `output`:
+growing `output` can move it. Likewise, the block procs that write into
+a `dst` need it to share no bytes with their input or dictionary.
+
 With `std/streams`, `import lz4/streamio` gives `compressStream(input,
 output, opts)` and `decompressStream(input, output, maxOutputSize)` (and
 overloads that take a dictionary).
@@ -105,6 +109,26 @@ The decompression procs take a `maxOutputSize`, the most they may produce,
 which bounds memory use: LZ4 data can expand about 255 times (1 GiB from
 about 4 MiB). Pass the most you expect, or `high(int)` (`high(int64)`
 where the limit is an int64) for no limit.
+
+The checksums of a frame (XXH32) catch accidental damage, not tampering:
+whoever changes the data can compute them again, or clear the flags of
+the block and content checksums, leave those out and compute the header
+checksum again. A frame without them decodes without error, and so does
+a legacy frame, which has none.
+The input may also hold several frames, which `decompressFrame`,
+`decompress` and `decompressStream` all decode, while `readFrameInfo`
+reads only the first header. To require checksums, decode with a
+`FrameDecoder`, call `frameInfo` after every `feed` and decide by
+`info.kind`: check `blockChecksum` and `contentChecksum` for `fkNormal`,
+and accept or reject `fkSkippable` (no content) and `fkLegacy` (no
+checksums) as you need. As `feed` stops after each frame header, a frame
+is rejected before any of its content is appended. A block checksum is
+checked before its block is appended, but the content checksum only at
+the end of the frame, after all of its blocks: to use only verified
+content of a normal frame, hold its output until `atFrameEnd`. A legacy
+frame has no end mark, so `atFrameEnd` stays false after it: it ends when
+`frameInfo` reports the next frame, or at `finish`. To detect tampering,
+check a MAC or a signature.
 
 ### Errors
 
