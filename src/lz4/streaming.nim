@@ -447,6 +447,8 @@ proc write*(
   ## header comes with the first call), a seq of bytes or a string; the rest
   ## waits for more data, `flush` or `finish`. Whole blocks are compressed
   ## where they are, except those that go through the encoder's buffer.
+  ## `data` must not be part of `output`: growing `output` can move it, and
+  ## `data` would then refer to freed memory. Nothing checks this.
   ##
   ## Raises ekInvalidArgument when `data` goes past the announced content
   ## size, after `finish`, and for an encoder that `initFrameEncoder` did
@@ -949,7 +951,9 @@ proc feed*(
   ## frame header, before any of the frame's content (so that `frameInfo`
   ## can be checked first), and at the end of a frame. The result may be
   ## less than `input.len`: feed the rest again to go on. A non-empty
-  ## `input` always consumes at least one byte.
+  ## `input` always consumes at least one byte. `input` must not be part of
+  ## `output`: growing `output` can move it, and `input` would then refer
+  ## to freed memory. Nothing checks this.
   ##
   ## The caller may empty `output` between calls: the decoder keeps the
   ## history that linked blocks need.

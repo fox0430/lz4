@@ -2,6 +2,14 @@
 ## dictionary. A block has no header, checksum or decompressed length; the
 ## caller keeps the length. `lz4` exports this module, and this module exports
 ## `lz4/types`.
+##
+## The procs that write into a `dst` need it to share no bytes with `src`
+## or `dict`. Nothing checks this: in place, compressing can write a wrong
+## block or return 0, and decompressing can give wrong bytes or raise any
+## decoding error (`ekMalformed`, `ekOutputTooSmall`) for a valid block.
+## The library's memory safety covers any
+## content of the buffers, not buffers that overlap. A dictionary may end
+## right where `dst` starts.
 
 import types, private/[common, hc, blockimpl]
 export types

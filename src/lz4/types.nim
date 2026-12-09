@@ -11,7 +11,12 @@ type
     ekOutputTooSmall
       ## The caller-provided output buffer is too small
       ## (`decompressBlockInto`).
-    ekChecksum ## A header, block or content checksum does not match.
+    ekChecksum
+      ## A header, block or content checksum does not match. The checksums
+      ## (XXH32) catch accidental damage, not tampering: whoever changes
+      ## the data can compute them again, and leave out the block and
+      ## content checksums by clearing their flags and computing the
+      ## header checksum again.
     ekUnsupported ## The data needs a dictionary that was not given.
     ekLimitExceeded ## `maxOutputSize` or the input size limit was exceeded.
     ekInvalidArgument

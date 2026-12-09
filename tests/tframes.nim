@@ -285,6 +285,16 @@ suite "frame decompression":
     check readFrameInfo(f, info) == 11
     check info.hasDictId and info.dictId == 1234
 
+  test "a frame without checksums decodes, readFrameInfo tells":
+    # The checksums are not tamper detection (README, ekChecksum): a frame
+    # may leave them out, and only the header says so.
+    let data = textLike(3000)
+    let f = compressFrame(data, FrameOptions(contentChecksum: false))
+    check decompressFrame(f, high(int)) == data
+    var info: FrameInfo
+    check readFrameInfo(f, info) > 0
+    check not info.contentChecksum and not info.blockChecksum
+
 suite "dictionaries (decompressFrame with dict)":
   let dict = textLike(100_000, 91)
   # A block that copies 300 bytes from 1000 bytes before its start, then
