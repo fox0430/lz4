@@ -7,11 +7,18 @@
 import common, blockimpl, hc, xxhash32
 
 const
-  LegacyMaxStored* = LegacyBlockSize + LegacyBlockSize div 255 + 16
+  LegacyMaxStored* = blockBound(LegacyBlockSize)
     ## Largest stored block of a legacy frame; a larger value is the magic
     ## number of the next frame.
   RebaseLimit = 1 shl 30 ## See prepareLinked.
   LegacyFrameInfo* = FrameInfo(kind: fkLegacy, blockIndependent: true)
+
+func legacyBound*(n: int): int =
+  ## Room for the legacy frame of `n` input bytes (0 <= n <= MaxOneBuffer):
+  ## the magic number, then each block's size and blockBound.
+  let rest = n mod LegacyBlockSize
+  4 + n div LegacyBlockSize * (4 + LegacyMaxStored) +
+    (if rest > 0: 4 + blockBound(rest) else: 0)
 
 func blockSizeBytes*(id: BlockSizeId): int =
   1 shl (16 + 2 * ord(id))
@@ -97,13 +104,14 @@ proc writeHeader*(
   dst[4] = flg
   dst[5] = byte((ord(opts.blockSize) + 4) shl 4)
   var p = 6
-  if contentSize != 0:
+  if (flg and 0x08) != 0:
     writeLE64(dst, p, contentSize)
     p += 8
-  if opts.dictId != 0:
+  if (flg and 0x01) != 0:
     writeLE32(dst, p, opts.dictId)
     p += 4
   dst[p] = byte((xxh32(dst.toOpenArray(4, p - 1)) shr 8) and 0xFF)
+  doAssert p + 1 == headerLength(flg)
   p + 1
 
 # Block compression

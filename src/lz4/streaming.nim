@@ -1124,6 +1124,10 @@ proc compressFrame*(
   ##
   ## Every call makes new tables. To compress many short inputs, reuse a
   ## FrameEncoder (`compressFrame(e, src, opts)`).
+  ##
+  ## Raises ekLimitExceeded when `src` is larger than high(int) div 2 bytes,
+  ## which can only happen with 32-bit ints: the whole frame must fit in one
+  ## buffer.
   encodeAll(src, [], nil, opts, result)
 
 proc compressFrame*(
@@ -1133,6 +1137,8 @@ proc compressFrame*(
   ## `initFrameEncoder(dict, ...)`), as `lz4 -D` does: the frame is that of
   ## LZ4F_compressFrame_usingCDict. To compress many frames with one
   ## dictionary, prepare it once (`initFrameDict`).
+  ##
+  ## Raises ekLimitExceeded as `compressFrame(src, opts)` does.
   encodeAll(src, dict, nil, opts, result)
 
 proc compressFrame*(
@@ -1142,6 +1148,8 @@ proc compressFrame*(
   ## `dict` prepared, which costs less than indexing it again: a short
   ## frame costs little more than without a dictionary. `dict` is only
   ## read (see `FrameDict`).
+  ##
+  ## Raises ekLimitExceeded as `compressFrame(src, opts)` does.
   encodeAll(src, [], dict.prepared, opts, result)
 
 proc compress*(s: string, opts = FrameOptions()): string {.raises: [Lz4Error].} =

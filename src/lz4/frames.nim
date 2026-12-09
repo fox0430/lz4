@@ -69,10 +69,8 @@ proc legacyFrame(
 ) {.raises: [Lz4Error].} =
   ## Writes the legacy frame of `src` to the empty `dst`.
   var output: typeof(dst)
-  # Room for each block's size and compressBound.
   checkOneBuffer(src.len)
-  let nblocks = (src.len + LegacyBlockSize - 1) div LegacyBlockSize
-  output.setLenNoInit(4 + nblocks * (4 + 16) + src.len + src.len div 255)
+  output.setLenNoInit(legacyBound(src.len))
   writeLE32(output.asBytes(0, output.high), 0, LegacyMagic)
   var op = 4
   var c: BlockCompressor
@@ -85,7 +83,9 @@ proc legacyFrame(
       output.asBytes(op + 4, output.high),
       blockLevel,
     )
-    # compressBound is always enough: legacy blocks are never stored.
+    # compressBound is always enough: legacy blocks are never stored. A 0
+    # here would write an empty block and silently drop the data.
+    doAssert n > 0, "legacy block did not fit in its compressBound"
     writeLE32(output.asBytes(0, output.high), op, uint32(n))
     op += 4 + n
     pos += blockLen

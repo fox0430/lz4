@@ -18,7 +18,10 @@ const
   MaxDistance* = 65535
   HashLog* = 12
   SkipTrigger* = 6
-  MaxInputSize* = 0x7E000000 ## The format's input size limit
+  MaxInputSize* = 0x7E000000 ## The block format's input size limit
+  MaxOneBuffer* = high(int) div 2
+    ## The input size limit of the one-shot frame procs (see checkOneBuffer):
+    ## unreachable with 64-bit ints, below MaxInputSize with 32-bit ones.
   AccelerationMax* = 65537 ## Largest supported acceleration
   WindowSize* = 65536 ## History a linked block can refer to
   RunMask* = 15
@@ -36,6 +39,17 @@ const useSafe* = defined(lz4Safe)
 
 type Bytes* = ptr UncheckedArray[byte] ## Raw bytes for the fast code paths.
 
+func extraLengthBytes*(n: int): int {.inline.} =
+  ## The bytes that follow the token for a literal length or match code `n`
+  ## (0 <= n < 2^31): none below 15, then 1 + (n - 15) div 255, as
+  ## writeLengthBytes writes them.
+  int((uint32(n) + uint32(255 - RunMask)) div 255)
+
+func blockBound*(n: int): int {.inline.} =
+  ## The largest block `n` input bytes compress to, for 0 <= n <=
+  ## MaxInputSize (compressBound without its range check).
+  n + n div 255 + 16
+
 func dictTail*(dictLen: int): int {.inline.} =
   ## Where the usable part of a dictionary of `dictLen` bytes starts: only
   ## its last 64 KiB can be referred to.
@@ -48,7 +62,7 @@ proc checkOneBuffer*(srcLen: int) {.raises: [Lz4Error].} =
   ## Raises ekLimitExceeded when the output of `srcLen` input bytes may not
   ## fit in one buffer: the bounds of the frame procs, a little more than
   ## `srcLen`, are computed without overflow below this.
-  if srcLen > high(int) div 2:
+  if srcLen > MaxOneBuffer:
     raiseLz4(ekLimitExceeded, "the input is too large for one buffer")
 
 # Byte-wise, endian-independent helpers. Callers must have checked the
@@ -174,7 +188,7 @@ template writeLastLiterals*(
   ## block: a token and the literals. False when they do not fit before
   ## `olimit`; the check keeps -d:danger builds inside the output.
   let lastRun = iend - anchor
-  if lastRun + 1 + (lastRun + 255 - RunMask) div 255 > olimit - op:
+  if lastRun + 1 + extraLengthBytes(lastRun) > olimit - op:
     false
   else:
     if lastRun >= RunMask:

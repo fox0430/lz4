@@ -611,10 +611,6 @@ func accelerationOf*(level: int): int =
   else:
     1
 
-template div255(n: int): int =
-  # n div 255 for 0 <= n < 2^32, in 32-bit unsigned arithmetic.
-  int(uint32(n) div 255)
-
 template hash5(v: uint64): int =
   ## The 5-byte hash of the 32-bit table.
   int(((v shl 24) * 889523592379'u64) shr (64 - HashLog))
@@ -787,7 +783,9 @@ proc compressImpl[T: HashTable | HashTable16](
       inc op
       # Room for the length bytes, the literals, an offset, the next token
       # and 5 last literals: 8 bytes past the literals.
-      if unlikely(litLength + (2 + 1 + LastLiterals) + div255(litLength) > olimit - op):
+      if unlikely(
+        extraLengthBytes(litLength) + litLength + (2 + 1 + LastLiterals) > olimit - op
+      ):
         return 0
       if litLength >= RunMask:
         wb(token, byte(RunMask shl 4))
@@ -818,7 +816,7 @@ proc compressImpl[T: HashTable | HashTable16](
         op += 2
         let matchCode = countMatch(ip + MinMatch, match + MinMatch, matchlimit, ext)
         ip += matchCode + MinMatch
-        if unlikely((1 + LastLiterals) + div255(matchCode + 240) > olimit - op):
+        if unlikely(extraLengthBytes(matchCode) + (1 + LastLiterals) > olimit - op):
           return 0
         if matchCode >= MlMask:
           wb(token, ob(token) + byte(MlMask))
