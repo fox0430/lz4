@@ -17,15 +17,18 @@ and decompression, one-shot and streaming.
   The fuzzers (`nimble fuzzAsan`, libFuzzer targets in `fuzz/`) run with
   AddressSanitizer and the signed overflow and shift checks of
   UndefinedBehaviorSanitizer.
-- Same output as liblz4, byte for byte in the tests on little-endian
-  64-bit systems: the compressors are ports of lz4.c and lz4hc.c. With a
-  dictionary, blocks match `LZ4_loadDict` (`LZ4_loadDictHC`) and the
-  `_continue` functions, and frames match `lz4 -D` (LZ4F prepares the
-  dictionary its own way, so a frame's blocks may differ from
-  `compressBlock`'s). Some linked frames may differ, and decode the same:
-  beyond 1 GiB at level 2, after `FrameEncoder.flush` with a dictionary at
-  the fast levels, and against the `lz4` tool from 4 MiB on (see
-  `FrameOptions.level`, `flush` and `compressFrame`).
+- Same output as liblz4 1.10.0, byte for byte in the tests on
+  little-endian 64-bit systems: the compressors are ports of its lz4.c
+  and lz4hc.c (liblz4 1.11's fast compressor and level 12 make
+  different output in the benchmark, and other levels were not
+  compared, see Performance). With a dictionary, blocks match
+  `LZ4_loadDict` (`LZ4_loadDictHC`) and the `_continue` functions, and
+  frames match `lz4 -D` (LZ4F prepares the dictionary its own way, so a
+  frame's blocks may differ from `compressBlock`'s). Some linked frames
+  may differ, and decode the same: beyond 1 GiB at level 2, after
+  `FrameEncoder.flush` with a dictionary at the fast levels, and against
+  the `lz4` tool from 4 MiB on (see `FrameOptions.level`, `flush` and
+  `compressFrame`).
 
 ## Requirements
 
@@ -159,27 +162,33 @@ smaller as the level grows (13 and more are 12).
 
 ## Performance
 
-Speed relative to liblz4 1.10.0 (100 % is the same speed), measured with
-`nim c -r -d:danger bench/bench.nim <files>` on the files of the Silesia
-corpus, on an AMD Ryzen 9 7950X with gcc. The ranges span the files.
-`nimble bench` runs the same benchmark on built-in data instead. The
-benchmark links the system liblz4 (or the one `-d:clz4Link=...` names) and
-prints its version, the CPU, the compiler and the main build flags.
+Speed relative to liblz4 (100 % is the same speed) on the Silesia
+corpus, gcc: `taskset -c 6 nim c -r -d:danger bench/bench.nim <files>`,
+best of three alternating runs per version, liblz4 built with
+`make -C lib liblz4.a` and linked with `-d:clz4Link=<path>`
+(without it, or the `CLZ4_LINK` environment variable, the benchmark links
+the system liblz4 with `-llz4`). Ranges span the files. `nimble bench`
+runs the same benchmark on built-in data. Every run prints the liblz4 version
+it linked, the CPU, the compiler and the build flags.
 
-| Operation                                                     | Speed     |
-| ------------------------------------------------------------- | --------- |
-| Block decompression                                           | -         |
-| Frame decompression into a buffer made beforehand             | 113-144 % |
-| Frame decompression with `decompressFrame` (grows its result) | 109-144 % |
-| Fast compression, one block                                   | 87-93 %   |
-| Fast compression, 64 KiB blocks                               | 83-95 %   |
-| High compression (levels 9 and 12)                            | 66-98 %   |
+| Operation                                                     | vs 1.11.1  | vs 1.10.0 |
+| ------------------------------------------------------------- | ---------- | --------- |
+| Block decompression                                           | 81-100 %   | 94-102 %  |
+| Frame decompression into a buffer made beforehand             | 131-148 %  | 135-155 % |
+| Frame decompression with `decompressFrame` (grows its result) | 115-147 %  | 119-155 % |
+| Fast compression, one block                                   | 91-101 %   | 97-108 %  |
+| Fast compression, 64 KiB blocks                               | 91-108 %   | 91-101 %  |
+| High compression, level 9                                     | 98-107 %   | 97-100 %  |
+| High compression, level 12                                    | 78-91 %    | 93-98 %   |
 
-Frame decompression uses the default options, checks the content
-checksum and is compared with `LZ4F_decompress` writing into a buffer
-made beforehand. Block decompression has not been measured on the
-Silesia corpus since the benchmark has both libraries decode the same
-blocks (before, each decoded the blocks it had made: 80-88 %).
+Decompression reads this library's output, whole files as one block or
+64 KiB blocks; frames use the default options and are compared with
+`LZ4F_decompress` into a buffer made beforehand. Level 12 skips the 4
+files above 16 MiB. The compressors port liblz4 1.10.0 and match its
+output. liblz4 1.11's fast compressor and level 12 make slightly
+different output (level 12 on 2 of the 8 files, ooffice and sao), so
+those rows against 1.11.1 are not a pure speed comparison; at level 9
+the ratios match on every file.
 
 ## License
 
