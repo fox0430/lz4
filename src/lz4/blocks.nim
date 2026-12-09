@@ -59,6 +59,7 @@ proc decodeNew(
   let scan = decodedLength(src, dict.len - tail, maxOutputSize, total)
   if scan != dsOk:
     raiseBlockError(src, dict.len - tail, scan, ekLimitExceeded)
+  checkBufferLen(total)
   var output: typeof(dst)
   output.setLenNoInit(total)
   var dstEnd = 0
@@ -90,9 +91,9 @@ proc decompressBlock*(
   ##
   ## Raises `Lz4Error` with `ekInvalidArgument` when `maxOutputSize` is
   ## negative (checked first). Otherwise it raises `ekLimitExceeded` when the
-  ## result would be longer than `maxOutputSize`, and `ekMalformed` when
-  ## `src` is not a valid block (whatever the non-negative `maxOutputSize`
-  ## is).
+  ## result would be longer than `maxOutputSize` (or, with 32-bit ints, than
+  ## one buffer holds: just under 1 GiB), and `ekMalformed` when `src` is
+  ## not a valid block (whatever the non-negative `maxOutputSize` is).
   ##
   ## A valid block ends with a sequence of literals only, and its matches
   ## refer to decoded bytes at an offset of 1 or more. End rules 2 and 3 of
@@ -207,7 +208,11 @@ proc join(c: var BlockCompressor, dict, src: openArray[byte], id: int) =
   ## Puts `dict`, then `src` (at least MinLength bytes) in c.joined: the HC
   ## compressor reads a dictionary in the same buffer as the block, faster
   ## than apart. `dict` is not copied again when it is the BlockDict `id`
-  ## already there (0: none).
+  ## already there (0: none). Raises ekLimitExceeded when they do not fit
+  ## in one buffer, which can only happen with 32-bit ints.
+  checkBufferLen(
+    dict.len + src.len, "the dictionary and the block do not fit in one buffer"
+  )
   c.joined.setLenNoInit(dict.len + src.len)
   if id == 0 or c.joinedDict != id:
     copyMem(c.joined[0].addr, dict[0].unsafeAddr, dict.len)
@@ -230,6 +235,9 @@ proc compressBlockInto*(
   ## Same as `compressBlockInto(src, dict, dst, level)`, reusing the tables
   ## of `c`. The dictionary is read and indexed on every call: to compress
   ## many blocks with one dictionary, prepare it once (`initBlockDict`).
+  ## At HC levels it raises ekLimitExceeded also when the 64 KiB of
+  ## dictionary and `src` do not fit in one buffer, which can only happen
+  ## with 32-bit ints (an input of nearly 1 GiB).
   checkInputSize(src.len)
   let tail = dictTail(dict.len)
   let dictLen = dict.len - tail
@@ -275,6 +283,8 @@ proc compressBlockInto*(
   ## dictionary `dict`, at its level, into `dst`. The result equals
   ## `compressBlockInto(src, dict, dst, level)` without reading the
   ## dictionary again: a short input costs little more than without one.
+  ## Raises ekLimitExceeded as `compressBlockInto(c, src, dict, dst, level)`
+  ## does.
   checkInputSize(src.len)
   if dict.data.len == 0:
     return c.compressBlockInto(src, dst, dict.state.level)
@@ -299,7 +309,8 @@ proc compressBlockInto*(
   ##
   ## The block is liblz4's from LZ4_loadDict and LZ4_compress_fast_continue
   ## (HC from level 2); frames prepare dictionaries differently, so their
-  ## blocks may differ.
+  ## blocks may differ. Raises ekLimitExceeded as
+  ## `compressBlockInto(c, src, dict, dst, level)` does.
   if dict.len == 0:
     compressBlockInto(src, dst, level)
   else:
@@ -313,6 +324,7 @@ proc compressNew(
   ## Writes the block of `src` after `dict` (none when empty) to the empty
   ## `dst`, made in a buffer of `compressBound`.
   checkInputSize(src.len)
+  checkBufferLen(compressBound(src.len))
   var output: typeof(dst)
   output.setLenNoInit(compressBound(src.len))
   output.setLenNoInit(
@@ -323,7 +335,9 @@ proc compressNew(
 
 proc compressBlock*(src: openArray[byte], level = 0): seq[byte] {.raises: [Lz4Error].} =
   ## Compresses `src` as one LZ4 block, with new tables as
-  ## `compressBlockInto(src, dst, level)` does.
+  ## `compressBlockInto(src, dst, level)` does. Raises `ekLimitExceeded`
+  ## also when `compressBound(src.len)` does not fit in one buffer, which
+  ## can only happen with 32-bit ints (an input of nearly 1 GiB).
   compressNew(src, [], level, result)
 
 proc compressBlock*(s: string, level = 0): string {.raises: [Lz4Error].} =
@@ -335,6 +349,7 @@ proc compressBlock*(
 ): seq[byte] {.raises: [Lz4Error].} =
   ## Compresses `src` as one LZ4 block that may refer to the last 64 KiB of
   ## the dictionary `dict` (see `compressBlockInto(src, dict, dst, level)`).
+  ## Raises ekLimitExceeded as `compressBlock(src, level)` does.
   compressNew(src, dict, level, result)
 
 proc compressBlock*(s: string, dict: string, level = 0): string {.raises: [Lz4Error].} =

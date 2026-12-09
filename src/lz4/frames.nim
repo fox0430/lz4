@@ -70,7 +70,9 @@ proc legacyFrame(
   ## Writes the legacy frame of `src` to the empty `dst`.
   var output: typeof(dst)
   checkOneBuffer(src.len)
-  output.setLenNoInit(legacyBound(src.len))
+  let bound = legacyBound(src.len)
+  checkBufferLen(bound)
+  output.setLenNoInit(bound)
   writeLE32(output.asBytes(0, output.high), 0, LegacyMagic)
   var op = 4
   var c: BlockCompressor
@@ -103,8 +105,9 @@ proc compressLegacyFrame*(
   ##
   ## `level` is read as `lz4 -l` reads it: negative levels use acceleration
   ## `-level` (at most 65537), 0 to 2 the default fast compressor, 3 to 12
-  ## HC. Raises ekLimitExceeded when `src` is too large for the result to fit
-  ## in one buffer (above high(int) div 2 bytes).
+  ## HC. Raises ekLimitExceeded when the result may not fit in one buffer of
+  ## high(int) div 2 bytes, which can only happen with 32-bit ints (an input
+  ## of nearly 1 GiB).
   legacyFrame(src, level, result)
 
 proc compressLegacy*(s: string, level = 0): string {.raises: [Lz4Error].} =

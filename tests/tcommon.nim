@@ -64,6 +64,30 @@ suite "common":
     o.addBytes([1'u8, 2])
     check o == "xy\1\2"
 
+  test "grownCapacity grows by half but not past one buffer":
+    check grownCapacity(0, 10) == 10
+    check grownCapacity(100, 101) == 150
+    check grownCapacity(100, 1000) == 1000
+    # Where Nim would grow past MaxOneBuffer: to it, or to what is asked.
+    let large = MaxOneBuffer div 3 * 2 + 3
+    check grownCapacity(large, large + 1) == MaxOneBuffer
+    check grownCapacity(MaxOneBuffer - 1, MaxOneBuffer) == MaxOneBuffer
+    check grownCapacity(MaxOneBuffer, MaxOneBuffer + 1) == MaxOneBuffer + 1
+    check grownCapacity(high(int), high(int)) == high(int)
+
+  test "reserveExact keeps the bytes and grows to just the capacity":
+    var b = @[1'u8, 2, 3]
+    b.reserveExact(2)
+    check b == @[1'u8, 2, 3]
+    b.reserveExact(1000)
+    check b == @[1'u8, 2, 3] and b.capacity == 1000
+    var s = "abc"
+    s.reserveExact(1000)
+    check s == "abc" and s.capacity == 1000
+    var e: seq[byte]
+    e.reserveExact(10)
+    check e.len == 0 and e.capacity == 10
+
   test "trimCapacity: more than a quarter unused, exactly a quarter, less":
     # Capacity 1000: 750 bytes leave exactly a quarter unused (kept), 749
     # leave more (moved to a buffer of 749).
@@ -175,6 +199,12 @@ suite "common: format helpers":
     checkOneBuffer(MaxOneBuffer)
     expectKind ekLimitExceeded:
       checkOneBuffer(MaxOneBuffer + 1)
+    checkBufferLen(0)
+    checkBufferLen(MaxOneBuffer)
+    expectKind ekLimitExceeded:
+      checkBufferLen(MaxOneBuffer + 1)
+    when sizeof(int) == 4:
+      check MaxOneBuffer == (1 shl 30) - 1
     check dictTail(0) == 0
     check dictTail(WindowSize) == 0
     check dictTail(WindowSize + 1) == 1
