@@ -12,6 +12,11 @@ on:
       - 'lz4.nimble'
       # tests/treadme.nim runs the examples of README.md.
       - 'README.md'
+      # Not these two documents in the directories above: nothing reads
+      # fuzz/README.md, and tests/tframes.nim skips tests/data/README.md.
+      # Named one by one, since tframes reads any other file in tests/data.
+      - '!fuzz/README.md'
+      - '!tests/data/README.md'
   push:
     paths: *paths
     branches:
