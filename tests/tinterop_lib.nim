@@ -259,6 +259,48 @@ suite "FrameEncoder and LZ4F's compression":
         check frame == lib
         check prepared == lib
 
+  test "linked level-2 blocks after a block that is stored":
+    # The second block is literals, a match into the first block and a few
+    # literals, so that it does not fit in its block size - 1 and the room
+    # left for the match's length bytes is near 6 (LZ4HC_encodeSequence
+    # counts them as length / 255). How far it gets before it gives up
+    # decides the positions lz4mid has hashed (the end of the match), which
+    # the third block, a copy of the second's end, finds. A match of m bytes
+    # needs about m literal length bytes, so j goes up with m; 258 is the
+    # last match with length div 255 = 0, 259 the first with 1, and the
+    # second block must still fit in 64 KiB.
+    withExactVersion:
+      let first = textLike(2000, 21)
+      var r = initRng(143)
+      for m in [19, 20, 40, 100, 258, 259]:
+        for j in 0 .. m + 21:
+          for k in [0, 1, 128, 254]:
+            let a = 15 + 255 * j + k
+            let extra = 1 + (a - 15) div 255
+            for d in -1 .. 1:
+              let t = 10 + extra - m + d
+              if t < 5 or a + m + t > 65536:
+                continue
+              var data = first
+              data.add randomBytes(a, r.next())
+              let s = r.below(first.len - m)
+              data.add first[s ..< s + m]
+              data.add randomBytes(t, r.next())
+              data.add data[data.len - 64 ..< data.len]
+              data.add randomBytes(200, r.next())
+              let writes = [(first.len, true), (a + m + t, true), (264, false)]
+              let opts = FrameOptions(blockIndependent: false, level: 2)
+              var e = initFrameEncoder(opts)
+              var frame: seq[byte]
+              var p = 0
+              for w in writes:
+                e.write(data.toOpenArray(p, p + w[0] - 1), frame)
+                if w[1]:
+                  e.flush(frame)
+                p += w[0]
+              e.finish(frame)
+              check frame == libCompressFrameStream(data, [], writes, 2, true)
+
 suite "dictionaries and liblz4":
   test "blocks compressed with LZ4_loadDict decode with decompressBlock":
     var r = initRng(131)

@@ -1,6 +1,6 @@
 ## Block format: hand-made blocks and boundary values.
 
-import std/[importutils, unittest]
+import std/[importutils, sequtils, unittest]
 import lz4, lz4/private/[blockimpl, common, hc]
 import datagen, blockutil, fuzzutil, errorcheck
 
@@ -204,6 +204,39 @@ suite "block compression":
         check decompressBlock(dst.toOpenArray(0, n - 1), data.len) == data
       if cap >= full.len:
         check n > 0
+
+  test "every dst size: 0 below the block, the same block from it, nothing past dst":
+    # Literals, then a match, then last literals, at the fast and HC levels.
+    # Each fit check reserves what is still to come, so a dst too small for
+    # the block gives 0 and any larger one gives the same block. The 16
+    # bytes after dst catch a write past it even in -d:danger builds.
+    const Guard = 16
+    block allSizes:
+      for level in [-5, 0, 9, 11]:
+        var c: BlockCompressor
+        # Literal runs of lits + q bytes cross 15 + 255 * k for k = 0 to 3.
+        for lits in toSeq(0 .. 300) & toSeq(500 .. 560):
+          let q = 4 + lits * 37 mod 300
+          let rep = randomBytes(q, uint64(lits))
+          let data =
+            randomBytes(lits, uint64(lits) + 1000) & rep & rep &
+            randomBytes(12, uint64(lits) + 2000)
+          let full = compressBlock(data, level)
+          var buf = newSeq[byte](full.len + 1 + Guard)
+          for cap in 0 .. full.len + 1:
+            for i in 0 ..< buf.len:
+              buf[i] = 0xA5
+            let n = c.compressBlockInto(data, buf.toOpenArray(0, cap - 1), level)
+            var ok = n == (if cap < full.len: 0 else: full.len)
+            if ok and n > 0:
+              ok = buf[0 ..< n] == full
+            for i in cap ..< cap + Guard:
+              ok = ok and buf[i] == 0xA5
+            if not ok:
+              checkpoint "level " & $level & ", lits " & $lits & ", cap " & $cap & " of " &
+                $full.len & ": " & $n
+              fail()
+              break allSizes
 
   test "BlockCompressor: long input, then short ones":
     # A table left over from the long input would point past the end of the

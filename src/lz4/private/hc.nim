@@ -629,7 +629,7 @@ proc hcImpl(
       var length = ip - anchor
       let token = op
       inc op
-      if length div 255 + length + (2 + 1 + LastLiterals) > olimit - op:
+      if extraLengthBytes(length) + length + (2 + 1 + LastLiterals) > olimit - op:
         ok = false
         break encode
       if length >= RunMask:
@@ -651,6 +651,11 @@ proc hcImpl(
       wb(op + 1, byte(offset shr 8))
       op += 2
       length = matchLength - MinMatch
+      # length div 255 is one byte short for some lengths, as in
+      # LZ4HC_encodeSequence, and must stay so: past this check lz4mid hashes
+      # the end of the match before it gives up, and a linked block that
+      # follows a stored one sees those hashes. The check is still
+      # necessary: the last literals' 5 bytes are always still to come.
       if length div 255 + (1 + LastLiterals) > olimit - op:
         ok = false
         break encode
@@ -915,14 +920,13 @@ proc hcImpl(
       let fullUpdate = level >= HcLevelMax
 
       template literalsPrice(litlen: int): int =
-        (if litlen >= RunMask: litlen + 1 + (litlen - RunMask) div 255
+        (if litlen >= RunMask: litlen + extraLengthBytes(litlen)
         else: litlen)
 
       template sequencePrice(litlen, mlen: int): int =
-        1 + 2 + literalsPrice(litlen) + (
-          if mlen >= MlMask + MinMatch: 1 + (mlen - (MlMask + MinMatch)) div 255
-          else: 0
-        )
+        1 + 2 + literalsPrice(litlen) +
+          (if mlen >= MlMask + MinMatch: extraLengthBytes(mlen - MinMatch)
+          else: 0)
 
       template longerMatch(p, minLen: int): HcMatch =
         let md = wider(p, p, minLen, nbSearches, true, true)

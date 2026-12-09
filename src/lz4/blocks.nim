@@ -144,7 +144,7 @@ func compressBound*(srcLen: int): int =
   if srcLen < 0 or srcLen > MaxInputSize:
     0
   else:
-    srcLen + srcLen div 255 + 16
+    blockBound(srcLen)
 
 proc checkInputSize(n: int) {.raises: [Lz4Error].} =
   if n > MaxInputSize:

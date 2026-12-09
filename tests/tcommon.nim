@@ -1,5 +1,6 @@
 import std/unittest
-import lz4/private/common
+import lz4/private/[common, frameimpl]
+from lz4/blocks import compressBound
 import errorcheck
 
 suite "common":
@@ -170,9 +171,10 @@ proc lastLiterals(
 suite "common: format helpers":
   test "checkOneBuffer and dictTail":
     checkOneBuffer(0)
-    checkOneBuffer(high(int) div 2)
+    check MaxOneBuffer == high(int) div 2
+    checkOneBuffer(MaxOneBuffer)
     expectKind ekLimitExceeded:
-      checkOneBuffer(high(int) div 2 + 1)
+      checkOneBuffer(MaxOneBuffer + 1)
     check dictTail(0) == 0
     check dictTail(WindowSize) == 0
     check dictTail(WindowSize + 1) == 1
@@ -200,6 +202,52 @@ suite "common: format helpers":
         checkpoint "n0 = " & $n0
         fail()
         break
+
+  test "extraLengthBytes counts what writeLengthBytes writes":
+    var ns: seq[int]
+    for n in 0 .. 1100:
+      ns.add n
+    for k in [1_000, 100_000, 8_000_000]:
+      for d in -1 .. 1:
+        ns.add 255 * k + RunMask + d
+    ns.add MaxInputSize
+    for n in ns:
+      let want =
+        if n >= RunMask:
+          lengthBytes(n - RunMask).len
+        else:
+          0
+      if extraLengthBytes(n) != want:
+        checkpoint "n = " & $n
+        fail()
+        break
+
+  test "blockBound is compressBound in range":
+    for n in [0, 1, 254, 255, 256, 65536, LegacyBlockSize, MaxInputSize]:
+      check blockBound(n) == compressBound(n)
+    check LegacyMaxStored == compressBound(LegacyBlockSize)
+
+  test "legacyBound is the sum over the blocks, at most the old bound":
+    proc perBlock(n: int): int =
+      result = 4
+      var left = n
+      while left > 0:
+        let b = min(left, LegacyBlockSize)
+        result += 4 + compressBound(b)
+        left -= b
+
+    proc oldBound(n: int): int =
+      let nblocks = (n + LegacyBlockSize - 1) div LegacyBlockSize
+      4 + nblocks * (4 + 16) + n + n div 255
+
+    var ns = @[0, 1, 255, 65536]
+    for k in 1 .. 4:
+      for d in -1 .. 1:
+        ns.add k * LegacyBlockSize + d
+    for n in ns:
+      check legacyBound(n) == perBlock(n)
+      check legacyBound(n) <= oldBound(n)
+    check legacyBound(MaxOneBuffer) > MaxOneBuffer # no overflow
 
   test "writeLastLiterals with exactly the room it needs, and one byte less":
     var src = newSeq[byte](600)
