@@ -19,9 +19,22 @@ const
   HashLog* = 12
   SkipTrigger* = 6
   MaxInputSize* = 0x7E000000 ## The block format's input size limit
-  MaxOneBuffer* = high(int) div 2
-    ## The input size limit of the one-shot frame procs (see checkOneBuffer):
-    ## unreachable with 64-bit ints, below MaxInputSize with 32-bit ones.
+  lz4MaxOneBuffer {.intdefine.} = 0
+    ## For the tests only (tests/tlimits.nim, set in tests/config.nims): a
+    ## lower MaxOneBuffer, so that the paths for it run with 64-bit ints
+    ## and small buffers.
+  MaxOneBuffer* =
+    if lz4MaxOneBuffer > 0:
+      min(lz4MaxOneBuffer, high(int) div 2)
+    else:
+      high(int) div 2
+    ## The size limit of a buffer that the procs make or grow (see
+    ## checkOneBuffer and checkBufferLen): unreachable with 64-bit ints,
+    ## below 1 GiB with 32-bit ones, where Nim reports a wrong capacity for
+    ## larger seqs and strings and grows them with a copy each time.
+  capsGrowth* = sizeof(int) < 8 or lz4MaxOneBuffer > 0
+    ## Whether setLenNoInit itself grows a buffer that Nim would grow past
+    ## MaxOneBuffer (see capGrowth).
   AccelerationMax* = 65537 ## Largest supported acceleration
   WindowSize* = 65536 ## History a linked block can refer to
   RunMask* = 15
@@ -65,6 +78,14 @@ proc checkOneBuffer*(srcLen: int) {.raises: [Lz4Error].} =
   if srcLen > MaxOneBuffer:
     raiseLz4(ekLimitExceeded, "the input is too large for one buffer")
 
+proc checkBufferLen*(
+    n: int, msg = "the output does not fit in one buffer"
+) {.raises: [Lz4Error].} =
+  ## Raises ekLimitExceeded with `msg` when a buffer of `n` bytes is above
+  ## MaxOneBuffer.
+  if n > MaxOneBuffer:
+    raiseLz4(ekLimitExceeded, msg)
+
 # Byte-wise, endian-independent helpers. Callers must have checked the
 # bounds; the indexing is a second line of defence that -d:danger removes.
 
@@ -95,35 +116,77 @@ proc writeLE64*(a: var openArray[byte], i: int, v: uint64) {.inline.} =
 
 type OutputBuffer* = seq[byte] | string
 
+func grownCapacity*(capacity, newLen: int): int =
+  ## The capacity to grow a buffer to for `newLen` bytes: by half at least,
+  ## as Nim grows it, but not past MaxOneBuffer when `newLen` fits in it.
+  ## Nim's own growth would go past it with 32-bit ints from a capacity of
+  ## about 683 MiB on.
+  let grown =
+    if capacity > MaxOneBuffer - capacity div 2:
+      MaxOneBuffer
+    else:
+      capacity + capacity div 2
+  max(newLen, grown)
+
+proc moveToBuffer(s: var OutputBuffer, capacity, newLen: int) =
+  ## Moves `s` to a new buffer of `capacity` bytes (more than its length),
+  ## keeping its bytes, with the length `newLen` (at most `capacity`). The
+  ## bytes after its old length are not zeroed.
+  let n = s.len
+  var t =
+    when s is string:
+      newStringUninit(capacity)
+    else:
+      newSeqUninit[byte](capacity)
+  if n > 0:
+    copyMem(t[0].addr, s[0].addr, n)
+  # Shorter than the buffer: nothing is zeroed.
+  when t is string:
+    t.setLen(newLen)
+  elif compiles(t.setLenUninit(newLen)):
+    t.setLenUninit(newLen)
+  else:
+    # refc before Nim 2.2.8: the length in the seq's header.
+    if capacity > 0:
+      cast[ptr int](t)[] = newLen
+  s = move t
+
+proc reserveExact*(s: var OutputBuffer, capacity: int) =
+  ## Moves `s` to a buffer of just `capacity` bytes when its own holds less.
+  if capacity > s.capacity:
+    s.moveToBuffer(capacity, s.len)
+
+template capGrowth(s: OutputBuffer, newLen: int) =
+  ## With 32-bit ints, grows `s` itself (see grownCapacity) when Nim would
+  ## grow it past MaxOneBuffer, where it reports a wrong capacity.
+  when capsGrowth:
+    if newLen > s.capacity and s.capacity > MaxOneBuffer - s.capacity div 2:
+      s.moveToBuffer(grownCapacity(s.capacity, newLen), s.len)
+
 proc setLenNoInit*(s: var seq[byte], newLen: Natural) {.inline.} =
   ## `setLen` without zero-filling the bytes it adds, nor, with refc before
-  ## Nim 2.2.8, those it removes.
+  ## Nim 2.2.8, those it removes. The capacity grows as grownCapacity says.
   when compiles(s.setLenUninit(newLen)):
+    capGrowth(s, newLen)
     s.setLenUninit(newLen)
   else:
     # refc before Nim 2.2.8 has no setLenUninit for seqs, and its setLen
     # zero-fills added bytes and the whole buffer when growing it. Grow with
     # a copy instead and write the length in the seq's header.
     if newLen > s.capacity:
-      var t = newSeqUninit[byte](max(newLen, s.capacity + s.capacity div 2))
-      if s.len > 0:
-        copyMem(t[0].addr, s[0].addr, s.len)
-      s = move t
-    if s.capacity > 0:
+      s.moveToBuffer(grownCapacity(s.capacity, newLen), newLen)
+    elif s.capacity > 0:
       cast[ptr int](s)[] = newLen
 
 proc setLenNoInit*(s: var string, newLen: Natural) =
   ## The same for strings, which Nim before 2.2.10 has no setLenUninit for.
   when defined(nimSeqsV2) and compiles(s.setLenUninit(newLen)):
+    capGrowth(s, newLen)
     s.setLenUninit(newLen)
   else:
+    # setLen zero-fills when it grows the capacity: grow with a copy.
     if newLen > s.capacity:
-      # setLen zero-fills when it grows the capacity: grow with a copy.
-      var t = newStringUninit(max(newLen, s.capacity + s.capacity div 2))
-      if s.len > 0:
-        copyMem(t[0].addr, s[0].addr, s.len)
-      t.setLen(newLen)
-      s = move t
+      s.moveToBuffer(grownCapacity(s.capacity, newLen), newLen)
     else:
       s.setLen(newLen)
 

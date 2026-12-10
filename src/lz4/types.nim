@@ -18,7 +18,9 @@ type
       ## content checksums by clearing their flags and computing the
       ## header checksum again.
     ekUnsupported ## The data needs a dictionary that was not given.
-    ekLimitExceeded ## `maxOutputSize` or the input size limit was exceeded.
+    ekLimitExceeded
+      ## `maxOutputSize`, the input size limit or the size of one buffer
+      ## (below 1 GiB with 32-bit ints) was exceeded.
     ekInvalidArgument
       ## An argument is invalid (for example a content size
       ## that does not match the data written).

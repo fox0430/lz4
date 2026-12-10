@@ -9,6 +9,7 @@
 ## frame, so the caller may empty `output` between calls.
 
 import types, private/[common, frameimpl, xxhash32]
+from private/blockimpl import DecodeStatus, decodedLength, raiseDecodeError
 export types
 
 type
@@ -96,6 +97,7 @@ type
     frameOut: int64 # content produced by the current frame
     frameIn: int64 # stored bytes of the current frame's blocks decoded so far
     oneShot: bool # decodeAll: own output, each feed has the rest of the input
+    stalled: bool # feed stopped before a block that does not fit in `output`
     digest: Xxh32State
     dict: seq[byte] # the last 64 KiB of the dictionary (empty: none)
     work: seq[byte] # linked frames: the history before this feed
@@ -299,6 +301,32 @@ proc checkOpen(e: FrameEncoder, call: string) {.raises: [Lz4Error].} =
   if e.finished:
     raiseLz4(ekInvalidArgument, call & ": the frame is already finished")
 
+proc checkOutputRoom(
+    e: FrameEncoder, outputLen, dataLen: int, ending = false
+) {.raises: [Lz4Error].} =
+  ## Raises ekLimitExceeded when what write (`dataLen` more bytes of input),
+  ## flush (none, with input pending) or finish (none, `ending`) appends may
+  ## take an output of `outputLen` bytes past one buffer, which can only
+  ## happen with 32-bit ints. The bound: the header if not yet written; for
+  ## write, the input with the pending block and 8 bytes for each block (its
+  ## size and checksum; at most two of them shorter than the block size); for
+  ## flush and finish, the pending block, if any, and its 8 bytes; for
+  ## finish, the end mark and the content checksum. A block is stored in at
+  ## most its input length (otherwise it is kept uncompressed).
+  let most = MaxOneBuffer - outputLen
+  if dataLen > most:
+    raiseLz4(ekLimitExceeded, "the output does not fit in one buffer")
+  var need = if e.started: 0 else: MaxHeaderSize
+  if dataLen > 0:
+    let input = e.fill + dataLen
+    need += input + (input div e.bsize + 2) * 8
+  elif e.fill > 0:
+    need += e.fill + 8
+  if ending:
+    need += (if e.opts.contentChecksum: 8 else: 4)
+  if need > most:
+    raiseLz4(ekLimitExceeded, "the output does not fit in one buffer")
+
 proc reserveBuffer(e: var FrameEncoder) {.raises: [].} =
   ## Makes the buffer when it is first needed (initFrameEncoder makes the
   ## one of a dictionary) and the dictionary's state in front of it.
@@ -452,10 +480,13 @@ proc write*(
   ##
   ## Raises ekInvalidArgument when `data` goes past the announced content
   ## size, after `finish`, and for an encoder that `initFrameEncoder` did
-  ## not make. Nothing changes then: the encoder can go on.
+  ## not make. Raises ekLimitExceeded when `output` may grow past one buffer
+  ## (just under 1 GiB), which can only happen with 32-bit ints. Nothing
+  ## changes then: the encoder can go on.
   e.checkOpen("write")
   if e.contentSize >= 0 and data.len > e.contentSize - e.written:
     raiseLz4(ekInvalidArgument, "more data than the announced content size")
+  e.checkOutputRoom(output.len, data.len)
   e.writeData(data, last = false, output)
 
 proc write*(
@@ -471,11 +502,14 @@ proc flush*(
   ## Compresses the pending input as a block now, even if it is shorter than
   ## the block size. Writes nothing when no input is pending, not even the
   ## header. Raises ekInvalidArgument for an encoder that was not made by
-  ## `initFrameEncoder` or whose frame is finished.
+  ## `initFrameEncoder` or whose frame is finished, and ekLimitExceeded as
+  ## `write` does; nothing changes then.
   ##
   ## In a linked frame with a dictionary at the fast levels, the blocks
   ## after a flush may differ from liblz4's.
   e.checkOpen("flush")
+  if e.fill > 0:
+    e.checkOutputRoom(output.len, 0)
   e.emitBlock(output)
 
 proc finish*(
@@ -483,13 +517,15 @@ proc finish*(
 ) {.raises: [Lz4Error].} =
   ## Writes the pending input, the end mark and the content checksum. Raises
   ## ekInvalidArgument when less data than the announced content size was
-  ## written, and as `write` does; nothing changes then.
+  ## written, and ekInvalidArgument and ekLimitExceeded as `write` does;
+  ## nothing changes then.
   ##
   ## The encoder keeps its tables and a buffer of up to 192 KiB for `reset`,
   ## and no longer refers to a FrameDict.
   e.checkOpen("finish")
   if e.contentSize >= 0 and e.written != e.contentSize:
     raiseLz4(ekInvalidArgument, "less data than the announced content size")
+  e.checkOutputRoom(output.len, 0, ending = true)
   e.startFrame(output)
   e.emitBlock(output)
   output.addLE32(0)
@@ -515,7 +551,8 @@ proc initFrameDecoder*(maxOutputSize: int64): FrameDecoder {.raises: [Lz4Error].
   ## legacy). `maxOutputSize` limits the total output of all `feed` calls
   ## (ekLimitExceeded) and bounds memory use on untrusted input; pass
   ## high(int64) for no limit. Raises ekInvalidArgument when
-  ## `maxOutputSize` is negative.
+  ## `maxOutputSize` is negative. With 32-bit ints, `output` holds at most
+  ## one buffer (just under 1 GiB): see `feed`.
   ##
   ## Besides `output`, the decoder keeps 128 KiB of history for linked
   ## blocks and a buffer for a block that arrives in pieces.
@@ -585,27 +622,22 @@ proc startNormalFrame(d: var FrameDecoder) =
   d.dictFirst = not d.info.blockIndependent and d.dict.len > 0
 
 proc growOutput(output: var OutputBuffer, n: int) =
-  if n > high(int) - output.len:
+  # Adding nothing always fits, even to an output already past MaxOneBuffer
+  # (which the caller may pass): decodeBlockData then stops before the
+  # block.
+  if n > 0 and n > MaxOneBuffer - output.len:
     raiseLz4(ekLimitExceeded, "the output does not fit in one buffer")
   output.setLenNoInit(output.len + n)
 
 proc reserve(s: var OutputBuffer, extra: int, exact = false) =
-  ## Grows the capacity of `s` to hold `extra` more bytes: as Nim grows it
-  ## (by half at least), or with `exact` to just that.
+  ## Grows the capacity of `s` to hold `extra` more bytes: as setLenNoInit
+  ## grows it (by half at least), or with `exact` to just that.
   let n = s.len
   if not exact:
     s.setLenNoInit(n + extra)
     s.setLenNoInit(n)
-  elif extra > s.capacity - n:
-    var t =
-      when s is string:
-        newStringUninit(n + extra)
-      else:
-        newSeqUninit[byte](n + extra)
-    if n > 0:
-      copyMem(t[0].addr, s[0].addr, n)
-    t.setLenNoInit(n)
-    s = move t
+  else:
+    s.reserveExact(n + extra)
 
 proc estimateLeft(d: FrameDecoder, inputLeft: int): int =
   ## For a frame without a content size: what `inputLeft` bytes of input
@@ -632,10 +664,11 @@ proc growFor(d: FrameDecoder, output: var OutputBuffer, room, inputLeft: int): i
   ## content size cannot cost much more than the input. In decodeAll's own
   ## output (`oneShot`) it grows to just the end.
   let len = output.len
-  let most = high(int) - len
+  let most = MaxOneBuffer - len
   let free = output.capacity - len
   if room <= free or room > most:
-    # It fits, or cannot (growOutput reports that).
+    # It fits, or cannot: decodeBlockData decodes it in what one buffer
+    # holds.
     return room
   let left =
     if d.sizeKnown:
@@ -696,10 +729,12 @@ proc keepHistory(d: var FrameDecoder, output: openArray[byte]) =
 
 proc decodeBlockData(
     d: var FrameDecoder, data: openArray[byte], inputLeft: int, output: var OutputBuffer
-) =
+): bool =
   ## Handles one complete block (`data` includes its checksum, if any).
   ## `inputLeft` is the input of this feed still to decode: `data` and what
-  ## follows it (only what follows for a block gathered in `blk`).
+  ## follows it (only what follows for a block gathered in `blk`). False
+  ## when the block is valid but its content does not fit in what one
+  ## buffer still holds (only with 32-bit ints); nothing changes then.
   let size = d.blockLen
   let legacy = d.state == stLegacyData
   if not legacy and d.info.blockChecksum and
@@ -727,6 +762,9 @@ proc decodeBlockData(
       else:
         d.growFor(output, room, inputLeft)
     if d.blockRaw:
+      # (An empty block adds nothing: it fits even past MaxOneBuffer.)
+      if room > 0 and room > MaxOneBuffer - before:
+        return false
       growOutput(output, room)
       if size > 0:
         copyMem(output[before].addr, data[0].addr, size)
@@ -743,25 +781,47 @@ proc decodeBlockData(
           if legacy: ekMalformed else: d.outOfRange,
         )
 
-      template decode(): int =
+      template lengthAfter(dict: openArray[byte], lowLimit: int): DecodeStatus =
+        decodedLength(
+          data.toOpenArray(0, size - 1), before - lowLimit + dict.len, structural, total
+        )
+
+      template withHistory(f: untyped): untyped =
         if legacy:
           # Legacy frames never use the dictionary.
-          decodeAfter(d.dict.toOpenArray(0, -1), before)
+          f(d.dict.toOpenArray(0, -1), before)
         elif d.info.blockIndependent:
-          decodeAfter(d.dict, before)
+          f(d.dict, before)
         elif d.dictFirst:
-          decodeAfter(d.dict, d.histStart)
+          f(d.dict, d.histStart)
         else:
-          decodeAfter(d.work.toOpenArray(0, d.winLen - 1), d.histStart)
+          f(d.work.toOpenArray(0, d.winLen - 1), d.histStart)
 
       # First in `space`, which growFor may make smaller than `room`; in
-      # `room` again if the block does not fit.
-      growOutput(output, space)
-      var e = decode()
+      # `room` again if the block does not fit. Both stop at what one buffer
+      # holds: `room` is what the block may add, often more than it does.
+      let fits = max(MaxOneBuffer - before, 0)
+      let first = min(space, fits)
+      growOutput(output, first)
+      var e = withHistory(decodeAfter)
       if e < 0:
-        output.setLenNoInit(before)
-        growOutput(output, room)
-        e = decode()
+        let second = min(room, fits)
+        if second > first:
+          output.setLenNoInit(before)
+          growOutput(output, second)
+          e = withHistory(decodeAfter)
+        if e < 0:
+          # Only with less than `room`, when one buffer cannot hold it. As
+          # decodeChecked does, an invalid block gives its own error, and
+          # one past the limit ekLimitExceeded, whatever the output holds.
+          output.setLenNoInit(before)
+          var total = 0
+          let s = withHistory(lengthAfter)
+          if s != dsOk:
+            raiseDecodeError(s, ekMalformed, if legacy: ekMalformed else: d.outOfRange)
+          if total > limit:
+            raiseDecodeError(dsOutputTooSmall, ekLimitExceeded)
+          return false
       output.setLenNoInit(e)
     let n = output.len - before
     d.total += n
@@ -776,6 +836,7 @@ proc decodeBlockData(
     output.setLenNoInit(before)
     # See `sticky`.
     raise e
+  true
 
 proc dropLargeBuffer(d: var FrameDecoder) =
   ## At the end of a frame: see KeptBlockBuffer.
@@ -819,9 +880,15 @@ proc startMagic(d: var FrameDecoder) =
 proc feedBlock(
     d: var FrameDecoder, input: openArray[byte], pos: var int, output: var OutputBuffer
 ): bool =
-  ## Feeds the current block; true once it has been decoded.
+  ## Feeds the current block; true once it has been decoded. When it does
+  ## not fit in `output`, sets `stalled` and gives back the bytes of it
+  ## that this input holds.
   if d.blkLen == 0 and input.len - pos >= d.need:
-    d.decodeBlockData(input.toOpenArray(pos, pos + d.need - 1), input.len - pos, output)
+    if not d.decodeBlockData(
+      input.toOpenArray(pos, pos + d.need - 1), input.len - pos, output
+    ):
+      d.stalled = true
+      return false
     pos += d.need
     return true
   let take = min(d.need - d.blkLen, input.len - pos)
@@ -834,7 +901,13 @@ proc feedBlock(
   pos += take
   if d.blkLen < d.need:
     return false
-  d.decodeBlockData(d.blk.toOpenArray(0, d.need - 1), input.len - pos, output)
+  if not d.decodeBlockData(d.blk.toOpenArray(0, d.need - 1), input.len - pos, output):
+    # (take > 0: a complete block is always decoded in the feed that
+    # completes it.)
+    d.blkLen -= take
+    pos -= take
+    d.stalled = true
+    return false
   d.blkLen = 0
   true
 
@@ -891,11 +964,13 @@ proc feedInput(
         d.state = stBlockData
         if d.need == 0:
           # An empty uncompressed block: decode it now.
-          d.decodeBlockData(d.hdr.toOpenArray(0, -1), input.len - pos, output)
+          discard d.decodeBlockData(d.hdr.toOpenArray(0, -1), input.len - pos, output)
           d.state = stBlockHeader
     of stBlockData:
       if d.feedBlock(input, pos, output):
         d.state = stBlockHeader
+      elif d.stalled:
+        return
     of stContentChecksum:
       if not d.gather(input, pos, 4):
         break
@@ -937,11 +1012,13 @@ proc feedInput(
       d.state = stLegacyData
       if d.need == 0:
         # Decode the invalid empty block now.
-        d.decodeBlockData(d.hdr.toOpenArray(0, -1), input.len - pos, output)
+        discard d.decodeBlockData(d.hdr.toOpenArray(0, -1), input.len - pos, output)
         d.state = stLegacySize
     of stLegacyData:
       if d.feedBlock(input, pos, output):
         d.state = stLegacySize
+      elif d.stalled:
+        return
 
 proc feed*(
     d: var FrameDecoder, input: openArray[byte], output: var (seq[byte] | string)
@@ -951,16 +1028,22 @@ proc feed*(
   ## frame header, before any of the frame's content (so that `frameInfo`
   ## can be checked first), and at the end of a frame. The result may be
   ## less than `input.len`: feed the rest again to go on. A non-empty
-  ## `input` always consumes at least one byte. `input` must not be part of
-  ## `output`: growing `output` can move it, and `input` would then refer
-  ## to freed memory. Nothing checks this.
+  ## `input` always consumes at least one byte, unless `feed` raises the
+  ## ekLimitExceeded below that the decoder does not keep. `input` must not
+  ## be part of `output`: growing `output` can move it, and `input` would
+  ## then refer to freed memory. Nothing checks this.
   ##
   ## The caller may empty `output` between calls: the decoder keeps the
   ## history that linked blocks need.
   ##
-  ## On an error, `output` keeps the blocks completed before it, and later
-  ## calls raise the same error. Raises ekInvalidArgument for a decoder
-  ## that `initFrameDecoder` did not make.
+  ## With 32-bit ints, `output` holds at most one buffer (just under
+  ## 1 GiB). `feed` stops before a block whose content does not fit in it,
+  ## and raises ekLimitExceeded when it stops there before consuming any
+  ## byte. That error alone is not kept: empty `output` and call again.
+  ##
+  ## On any other error, `output` keeps the blocks completed before it, and
+  ## later calls raise the same error. Raises ekInvalidArgument for a
+  ## decoder that `initFrameDecoder` did not make.
   d.checkReady()
   if input.len == 0:
     return 0
@@ -977,6 +1060,11 @@ proc feed*(
     # the next call.
     if d.state in {stBlockHeader, stBlockData} and not d.info.blockIndependent:
       d.keepHistory(output.asBytes(0, output.high))
+  if d.stalled:
+    d.stalled = false
+    if pos == 0:
+      # Not kept in `err`: the caller can empty `output` and go on.
+      raiseLz4(ekLimitExceeded, "the output does not fit in one buffer")
   pos
 
 proc feed*(
@@ -1020,7 +1108,9 @@ proc decompressFrame*(
   ## concatenated content. An empty `src` gives an empty result.
   ##
   ## `maxOutputSize` limits the total output (ekLimitExceeded): pass what
-  ## the caller expects, or high(int) for no limit. Raises ekMalformed for
+  ## the caller expects, or high(int) for no limit. With 32-bit ints, the
+  ## output must also fit in one buffer (just under 1 GiB; ekLimitExceeded
+  ## otherwise). Raises ekMalformed for
   ## invalid data, ekChecksum for a checksum mismatch, ekUnsupported when a
   ## frame with a dictionary id needs a dictionary that was not given, and
   ## ekInvalidArgument when `maxOutputSize` is negative. The blocks are
@@ -1068,7 +1158,8 @@ proc frameBound(src: openArray[byte], opts: FrameOptions): int {.raises: [Lz4Err
   ## length (otherwise it is kept uncompressed).
   checkOneBuffer(src.len)
   let bsize = blockSizeBytes(opts.blockSize)
-  MaxHeaderSize + (src.len + bsize - 1) div bsize * 8 + src.len + 8
+  result = MaxHeaderSize + (src.len + bsize - 1) div bsize * 8 + src.len + 8
+  checkBufferLen(result)
 
 proc encodeAll(
     e: var FrameEncoder,
@@ -1129,9 +1220,9 @@ proc compressFrame*(
   ## Every call makes new tables. To compress many short inputs, reuse a
   ## FrameEncoder (`compressFrame(e, src, opts)`).
   ##
-  ## Raises ekLimitExceeded when `src` is larger than high(int) div 2 bytes,
-  ## which can only happen with 32-bit ints: the whole frame must fit in one
-  ## buffer.
+  ## Raises ekLimitExceeded when the frame may not fit in one buffer of
+  ## high(int) div 2 bytes, which can only happen with 32-bit ints (an input
+  ## of nearly 1 GiB).
   encodeAll(src, [], nil, opts, result)
 
 proc compressFrame*(

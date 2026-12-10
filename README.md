@@ -113,6 +113,19 @@ which bounds memory use: LZ4 data can expand about 255 times (1 GiB from
 about 4 MiB). Pass the most you expect, or `high(int)` (`high(int64)`
 where the limit is an int64) for no limit.
 
+With 32-bit ints, one buffer holds less than 1 GiB (`high(int) div 2`
+bytes): Nim reports a wrong capacity for larger seqs and strings and
+grows them with a copy each time, which runs out of address space. The
+procs that make or grow a buffer raise `ekLimitExceeded` instead of
+going past it, whatever `maxOutputSize` is. When a `FrameEncoder` or
+`FrameDecoder` appends to your output, take the data out of it before
+it reaches that size. A `FrameDecoder` that cannot add the next block
+stops before it, and after an `ekLimitExceeded` for this can go on once
+the output is emptied. Near that size, growing a buffer may briefly need
+the old and the new one together, about 1.7 GiB of address space; if
+that cannot be had, Nim ends the process with an out-of-memory error
+rather than raising.
+
 The checksums of a frame (XXH32) catch accidental damage, not tampering:
 whoever changes the data can compute them again, or clear the flags of
 the block and content checksums, leave those out and compute the header
