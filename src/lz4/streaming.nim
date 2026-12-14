@@ -123,8 +123,8 @@ template sticky(e: var ErrorState, body: untyped) =
   except Lz4Error as ex:
     if not e.failed:
       e = ErrorState(failed: true, kind: ex.kind, msg: ex.msg)
-    # Re-raise by name: a bare raise breaks the raises annotation on Nim
-    # 2.2.0.
+    # Re-raise by name: before Nim 2.2.8 a bare raise breaks the raises
+    # annotation ("can raise an unlisted exception: Exception").
     raise ex
 
 # Encoder
