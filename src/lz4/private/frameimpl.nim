@@ -162,6 +162,9 @@ type FrameCompressor* = object
   table: FastTable
   base: int # fast, linked: table positions are from here
   afterDict: int # linked: the dictionary's length, until the first block
+  dictPending: bool
+    ## fast, linked: init left the table for the dictionary, which is not
+    ## loaded yet
   hc: HcBox
   dict: DictState # independent blocks: the dictionary in front of them
   dictCtx: DictState # HC, linked: the dictionary's state, which blocks search
@@ -178,10 +181,12 @@ proc linkedHc(c: var FrameCompressor): var HcState {.inline.} =
   doAssert not c.hc.isEmpty, "linked HC blocks without a history"
   c.hc[]
 
-proc init*(c: var FrameCompressor, level: int, linked: bool) =
+proc init*(c: var FrameCompressor, level: int, linked, withDict: bool) =
   ## Makes `c` a compressor for a new frame whose data starts at position 0
   ## of the buffers it is given. `c` is new (zeroed), or keeps its table
   ## and HC state from frames before, which give the blocks of new ones.
+  ## With `withDict`, setDictionary or usePrepared (with a dictionary that
+  ## is not empty) must follow before the first block.
   ## The fields are set one by one: constructing the object would clear its
   ## hash table once more.
   c.linked = linked
@@ -193,13 +198,18 @@ proc init*(c: var FrameCompressor, level: int, linked: bool) =
   c.dictCtx = DictState()
   c.ctxLeft = 0
   c.prepared = nil
+  c.dictPending = false
   if isHcLevel(level):
     # Linked blocks carry their history; independent ones start it again.
     c.hc.setCarried(linked)
     if linked:
       c.hc[].hcStart(0, level)
   elif linked:
-    c.table.startLinked()
+    if withDict:
+      # Loading the dictionary sets the whole table.
+      c.dictPending = true
+    else:
+      c.table.startLinked()
 
 proc setDictionary*(c: var FrameCompressor, buf: openArray[byte], dictLen: int) =
   ## Uses `buf[0 ..< dictLen]` (at most 64 KiB) as the dictionary of a new
@@ -212,6 +222,7 @@ proc setDictionary*(c: var FrameCompressor, buf: openArray[byte], dictLen: int) 
     if not c.usesHc:
       loadDict(c.table, buf, dictLen, dkFrame)
       c.base = dictBase(dictLen)
+      c.dictPending = false
   elif dictLen > 0:
     # Independent blocks start each from the dictionary's state.
     c.dict = initDictState(buf.toOpenArray(0, dictLen - 1), c.level, dkFrame)
@@ -239,6 +250,7 @@ proc usePrepared*(c: var FrameCompressor, p: ptr PreparedDict) =
     if not c.usesHc:
       copyDictTable(c.table, p.fast)
       c.base = dictBase(p.data.len)
+      c.dictPending = false
 
 proc prepareLinked*(c: var FrameCompressor, start, iend: int) =
   ## Keeps the fast table's positions in 32 bits on very large one-shot
@@ -303,6 +315,7 @@ proc compressData(
   ## not fit. Linked blocks must follow the previous ones (or the dictionary)
   ## in `src`; independent blocks with a dictionary must follow a copy of it
   ## at the start of `src`, except those of readsPrepared.
+  doAssert not c.dictPending, "a linked block before its dictionary"
   let firstAfterDict = c.afterDict > 0 # linked blocks only
   if firstAfterDict:
     doAssert start == c.afterDict, "a block not right after its dictionary"
