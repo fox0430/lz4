@@ -343,3 +343,28 @@ suite "common: format helpers":
               checkpoint "a " & $a & ", b " & $b & ", lim " & $lim & ": " & $g &
                 " instead of " & $want
               fail()
+
+suite "common: FrameCompressor":
+  test "a fast linked frame with a dictionary needs it before its first block":
+    # init leaves the table for the dictionary to set: what the frame
+    # before left in it must not reach a block.
+    var src = newSeq[byte](3000)
+    for i, b in src.mpairs:
+      b = byte((i * 7 + i div 13) mod 61)
+    let dictLen = 1000
+    var dst = newSeq[byte](src.len + 8)
+    var used: FrameCompressor
+    used.init(0, linked = true, withDict = false)
+    discard writeBlock(dst, 0, src, 0, src.len, used, false)
+    used.init(0, linked = true, withDict = true)
+    expect AssertionDefect:
+      discard writeBlock(dst, 0, src, dictLen, src.len, used, false)
+    used.init(0, linked = true, withDict = true)
+    used.setDictionary(src, dictLen)
+    let n = writeBlock(dst, 0, src, dictLen, src.len, used, false)
+    var fresh: FrameCompressor
+    fresh.init(0, linked = true, withDict = true)
+    fresh.setDictionary(src, dictLen)
+    var want = newSeq[byte](src.len + 8)
+    check writeBlock(want, 0, src, dictLen, src.len, fresh, false) == n
+    check dst[0 ..< n] == want[0 ..< n]

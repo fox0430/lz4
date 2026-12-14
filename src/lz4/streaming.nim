@@ -150,13 +150,13 @@ proc makeBuffer(e: var FrameEncoder, n: int) {.raises: [].} =
   e.buf.setLenNoInit(n)
 
 proc initFrame(
-    e: var FrameEncoder, opts: FrameOptions, contentSize: int64
+    e: var FrameEncoder, opts: FrameOptions, contentSize: int64, withDict: bool
 ) {.raises: [Lz4Error].} =
   ## Starts the frame of initFrameEncoder in `e`, without a dictionary yet
-  ## (see init). `e` is new (zeroed) or keeps its tables and buffer from
-  ## earlier frames (see reset). The fields are set one by one to avoid
-  ## clearing the compressor's 16 KiB hash table. Nothing changes when it
-  ## raises.
+  ## (see init; `withDict` says whether one follows). `e` is new (zeroed) or
+  ## keeps its tables and buffer from earlier frames (see reset). The fields
+  ## are set one by one to avoid clearing the compressor's 16 KiB hash
+  ## table. Nothing changes when it raises.
   if opts.writeContentSize and contentSize < 0:
     raiseLz4(ekInvalidArgument, "writeContentSize needs the content size")
   if not opts.writeContentSize and contentSize >= 0:
@@ -171,7 +171,7 @@ proc initFrame(
   e.started = false
   e.finished = false
   e.bsize = blockSizeBytes(opts.blockSize)
-  e.comp.init(opts.level, not opts.blockIndependent)
+  e.comp.init(opts.level, not opts.blockIndependent, withDict)
   e.fill = 0
   e.digest = initXxh32()
   e.dictLen = 0
@@ -185,7 +185,7 @@ proc init(
     e: var FrameEncoder, dict: openArray[byte], opts: FrameOptions, contentSize: int64
 ) {.raises: [Lz4Error].} =
   ## initFrame with the last 64 KiB of `dict` as the dictionary.
-  e.initFrame(opts, contentSize)
+  e.initFrame(opts, contentSize, withDict = dict.len > 0)
   e.bufDict = 0
   let tail = dictTail(dict.len)
   e.dictLen = dict.len - tail
@@ -201,8 +201,9 @@ proc init(
 ) {.raises: [Lz4Error].} =
   ## initFrame with the prepared dictionary `p[]` (none when nil or empty),
   ## which must outlive the frame (see `keep`).
-  e.initFrame(opts, contentSize)
-  if p == nil or p[].data.len == 0:
+  let withDict = p != nil and p[].data.len > 0
+  e.initFrame(opts, contentSize, withDict)
+  if not withDict:
     e.bufDict = 0
     return
   if readsPrepared(opts.level, not opts.blockIndependent):
