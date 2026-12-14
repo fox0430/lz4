@@ -46,11 +46,15 @@ jobs:
         os:
           - ubuntu-latest
         nim-version:
-          # The oldest version lz4.nimble accepts.
-          - '2.2.0'
           - 'stable'
           - 'devel'
         include:
+          # The oldest version lz4.nimble accepts. Nim 2.2.0 and 2.2.2 with
+          # refc do not keep global seqs of types with a =copy hook (such
+          # as seq[BlockDict]) alive.
+          - os: ubuntu-latest
+            nim-version: '2.2.4'
+            refc: true
           # arm64
           - os: macos-latest
             nim-version: 'stable'
@@ -73,6 +77,12 @@ jobs:
       - name: Run tests
         run: nimble test -y
         if: runner.os != 'Windows'
+
+      # refc builds other code on the oldest version: before Nim 2.2.8 it
+      # has no setLenUninit for seqs (see common.setLenNoInit).
+      - name: Run tests with refc
+        run: nimble testRefc -y
+        if: matrix.refc
 
       # No liblz4 or lz4 CLI on Windows.
       - name: Run tests (without liblz4 and the lz4 CLI)

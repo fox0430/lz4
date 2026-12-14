@@ -32,7 +32,8 @@ and decompression, one-shot and streaming.
 
 ## Requirements
 
-- Nim 2.2.0 or later (C / C++ backend)
+- Nim 2.2.4 or later (C / C++ backend), with any memory manager: 2.2.0 and
+  2.2.2 fail only with refc, but the package is tested from 2.2.4 on
 
 ## Usage
 
