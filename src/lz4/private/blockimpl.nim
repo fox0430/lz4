@@ -29,6 +29,11 @@ const WildSlack = 32
   ## Output room the fast decoder wants after a match before copying in
   ## whole chunks, which may write up to 31 bytes past the match.
 
+const WideSlack = 64
+  ## Room it wants before copying in 64-byte chunks, which may write up to
+  ## 63 bytes past the sequence. It is not required of every sequence: that
+  ## would leave more of a small block to the slower loop.
+
 proc decodeSequences(
     src: openArray[byte],
     dst: var openArray[byte],
@@ -78,16 +83,29 @@ proc decodeSequences(
           if i >= n:
             break
 
+      template copy64s(to, fro: Bytes, n: int) =
+        # As copy32s in 64-byte chunks, writing up to 63 bytes more. `fro`
+        # may be 64 or more bytes before `to`.
+        var i = 0
+        while true:
+          copyMem(to[i].addr, fro[i].addr, 64)
+          i += 64
+          if i >= n:
+            break
+
       template shortMatch(to, fro: Bytes) =
         # The common short match: at most 18 bytes, offset 8 or more.
         copyMem(to, fro, 8)
         copyMem(to[8].addr, fro[8].addr, 8)
         copyMem(to[16].addr, fro[16].addr, 2)
 
-      template chunkMatch(to, fro: Bytes, offset, matchLen: int) =
+      template chunkMatch(to, fro: Bytes, offset, matchLen: int, wide: bool) =
         # Copies a match `offset` (1 or more) bytes back in chunks, writing
-        # up to 31 bytes past it; the caller checked the room.
-        if offset >= 16:
+        # up to 31 bytes past it, or up to 63 when `wide`; the caller
+        # checked the room.
+        if offset >= 64 and wide:
+          copy64s(to, fro, matchLen)
+        elif offset >= 16:
           copy32s(to, fro, matchLen)
         elif offset >= 8:
           var i = 0
@@ -179,6 +197,11 @@ proc decodeSequences(
       template inp(k: int): int =
         int(bytesAt(ia)[k])
 
+      template wideRoom(n: int): bool =
+        # Whether `n` bytes at `oa` leave room for 64-byte chunks. Taken from
+        # oLimit: another limit in a register made some blocks slower.
+        n <= cast[int](oLimit - oa) - (WideSlack - WildSlack)
+
       # A token without a length byte has at most 14 literals, copied in 16
       # bytes when they start at iShort or before. A sequence starts at
       # oLimit or before, and a match other than a short one ends there or
@@ -215,13 +238,16 @@ proc decodeSequences(
               if b > srcLen - litLen:
                 bail()
               litLen += b
-              if b != 255:
+              if likely(b != 255):
                 break
             # Room for 32-byte chunks on both sides.
             if litLen > int(iEnd - ia) - WildSlack or litLen > int(oLimit - oa):
               bail()
             when copy:
-              copy32s(bytesAt(oa), bytesAt(ia), litLen)
+              if likely(litLen <= int(iEnd - ia) - WideSlack and wideRoom(litLen)):
+                copy64s(bytesAt(oa), bytesAt(ia), litLen)
+              else:
+                copy32s(bytesAt(oa), bytesAt(ia), litLen)
             ia += uint(litLen) + 2
           elif likely(ia < iShort):
             when copy:
@@ -250,10 +276,12 @@ proc decodeSequences(
               let b = inp(0)
               inc ia
               matchLen += b
+              if likely(b != 255):
+                # At most 255 above lenCap, which leaves room for that; the
+                # check against oLimit below stops it.
+                break
               if matchLen > lenCap:
                 bail()
-              if b != 255:
-                break
             matchLen += MinMatch
           if matchLen > cast[int](oLimit - oa):
             bail()
@@ -267,7 +295,13 @@ proc decodeSequences(
             bail()
           else:
             when copy:
-              chunkMatch(bytesAt(oa), bytesAt(oa - uint(offset)), offset, matchLen)
+              chunkMatch(
+                bytesAt(oa),
+                bytesAt(oa - uint(offset)),
+                offset,
+                matchLen,
+                wide = wideRoom(matchLen),
+              )
           oa += uint(matchLen)
 
   while true:
@@ -352,7 +386,7 @@ proc decodeSequences(
           if matchLen <= 18 and offset >= 8 and dstCap - op >= 18:
             shortMatch(to, fro)
           elif dstCap - op - matchLen >= WildSlack:
-            chunkMatch(to, fro, offset, matchLen)
+            chunkMatch(to, fro, offset, matchLen, wide = false)
           else:
             # Near the end of the output: 8-byte chunks that stay inside the
             # match, then the last bytes one by one.

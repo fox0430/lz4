@@ -163,6 +163,10 @@ jobs:
         if: ${{ !cancelled() && steps.setup.outcome == 'success' }}
         run: sudo sysctl vm.mmap_rnd_bits=28
 
+      - name: Block tests (-d:danger, ASan, UBSan)
+        if: ${{ !cancelled() && steps.aslr.outcome == 'success' }}
+        run: nimble testAsan -y
+
       - name: Mutation fuzzer (-d:danger, ASan, UBSan)
         if: ${{ !cancelled() && steps.aslr.outcome == 'success' }}
         run: nimble fuzzAsan -y

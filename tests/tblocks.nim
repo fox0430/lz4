@@ -69,6 +69,61 @@ suite "block decompression":
       let expected = expand(lits, 3, matchLen, @[])
       check decompressBlock(blk, expected.len) == expected
 
+  test "wide copies near the end write nothing past dst":
+    # Long literals or a long match, with 0 to 100 bytes of output room
+    # after them: the copies go in chunks of 64 bytes, 32 or less. The bytes
+    # after dst catch a write past it even in -d:danger builds.
+    const Guard = 64
+    let lits = randomBytes(200, 7)
+    for (litLen, offset, matchLen) in [
+      (100, 63, 70),
+      (100, 64, 19),
+      (100, 64, 64),
+      (100, 64, 65),
+      (100, 65, 129),
+      (128, 100, 300),
+      (65, 65, 4),
+      (200, 200, 33),
+    ]:
+      var blk = seqBytes(lits.toOpenArray(0, litLen - 1), offset, matchLen)
+      # Input after the match, so that the output is what runs out.
+      let tail = randomBytes(100, 8)
+      var expected = expand(lits[0 ..< litLen], offset, matchLen, @[])
+      blk.add seqBytes(tail, 0, 0, last = true)
+      expected.add tail
+      for cap in litLen .. expected.len:
+        var buf = newSeqWith(cap + Guard, 0xEE'u8)
+        if cap == expected.len:
+          check decompressBlockInto(blk, buf.toOpenArray(0, cap - 1)) == cap
+          check buf[0 ..< cap] == expected
+        else:
+          expectKind ekOutputTooSmall:
+            discard decompressBlockInto(blk, buf.toOpenArray(0, cap - 1))
+        check buf[cap ..^ 1].allIt(it == 0xEE)
+      # Room after the block: the result is the same.
+      for extra in 0 .. 100:
+        var dst = newSeq[byte](expected.len + extra)
+        check decompressBlockInto(blk, dst) == expected.len
+        check dst[0 ..< expected.len] == expected
+
+  test "wide copies near the end of the input":
+    # Long literals with a few to about 75 bytes of input after them, and
+    # ample output room, so that the input decides the size of the chunks.
+    # A read past the input does not change the output: only a build with
+    # ASan and -d:useMalloc (nimble testAsan) reports it, hence the input of
+    # the exact size.
+    let lits = randomBytes(200, 7)
+    for litLen in [64, 65, 100, 128, 129, 200]:
+      for tailLen in 0 .. 70:
+        let tail = randomBytes(tailLen, 8)
+        var blk = seqBytes(lits.toOpenArray(0, litLen - 1), 64, 20)
+        blk.add seqBytes(tail, 0, 0, last = true)
+        var expected = expand(lits[0 ..< litLen], 64, 20, @[])
+        expected.add tail
+        var dst = newSeq[byte](expected.len + 200)
+        check decompressBlockInto(exactCopy(blk), dst) == expected.len
+        check dst[0 ..< expected.len] == expected
+
   test "termination rules 2 and 3 are not enforced":
     # A match that ends right before a 0-length final literal run.
     let lits = [1'u8, 2, 3, 4]

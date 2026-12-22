@@ -83,6 +83,10 @@ const asanFlags =
   "-d:danger -d:useMalloc --cc:clang --debugger:native" & " --passC:" & sanitizers &
   " --passC:-fno-sanitize-recover=all" & " --passL:" & sanitizers
 
+task testAsan, "Run the block tests built with -d:danger, ASan and UBSan (needs clang)":
+  # Some reads past the input do not change the output: only ASan sees them.
+  exec "nim c -r --hints:off " & asanFlags & " tests/tblocks.nim"
+
 # FUZZ_SEED picks the seed (fuzz_mutate's default when unset or empty).
 proc fuzzMutate(flags: string) =
   let seed = getEnv("FUZZ_SEED")
