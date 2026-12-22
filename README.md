@@ -187,9 +187,9 @@ it linked, the CPU, the compiler and the build flags.
 
 | Operation                                                     | vs 1.11.1  | vs 1.10.0 |
 | ------------------------------------------------------------- | ---------- | --------- |
-| Block decompression                                           | 81-100 %   | 94-102 %  |
-| Frame decompression into a buffer made beforehand             | 131-148 %  | 135-155 % |
-| Frame decompression with `decompressFrame` (grows its result) | 115-147 %  | 119-155 % |
+| Block decompression                                           | 94-101 %   | 100-120 % |
+| Frame decompression into a buffer made beforehand             | 133-155 %  | 134-164 % |
+| Frame decompression with `decompressFrame` (grows its result) | 116-156 %  | 118-164 % |
 | Fast compression, one block                                   | 91-101 %   | 97-108 %  |
 | Fast compression, 64 KiB blocks                               | 91-108 %   | 91-101 %  |
 | High compression, level 9                                     | 98-107 %   | 97-100 %  |
