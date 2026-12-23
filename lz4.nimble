@@ -22,6 +22,9 @@ proc testFiles(): seq[string] =
     if name.startsWith("t") and name.endsWith(".nim"):
       result.add f
 
+# .github/workflows/readme-bench.yml runs tests/treadme.nim with the build
+# options of the tasks testPure to testRefc: keep its list in step with them.
+
 task testPure, "Run the tests that need neither liblz4 nor the lz4 CLI":
   for f in testFiles():
     if f.extractFilename notin interopTests:

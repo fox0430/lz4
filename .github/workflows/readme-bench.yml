@@ -1,0 +1,88 @@
+name: README and benchmarks
+
+# The checks that a change to README.md or bench/ needs, without the rest of
+# ci.yml, which runs them too when the library or the tests change.
+
+on:
+  pull_request:
+    paths: &paths
+      - '.github/workflows/readme-bench.yml'
+      - 'README.md'
+      - 'bench/**'
+  push:
+    paths: *paths
+    branches:
+      - main
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  # As in ci.yml.
+  group: readme-bench-${{ github.ref == 'refs/heads/main' && github.run_id || github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  check:
+    name: README and benchmarks on ${{ matrix.nim-version }} (${{ matrix.os }})
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 20
+    strategy:
+      fail-fast: false
+      matrix:
+        # The latest version and the oldest one lz4.nimble accepts. devel
+        # is left to the next run of ci.yml, which may fail on it anyway.
+        include:
+          - os: ubuntu-latest
+            nim-version: 'stable'
+          - os: ubuntu-latest
+            nim-version: '2.2.4'
+          # arm64
+          - os: macos-latest
+            nim-version: 'stable'
+          - os: windows-latest
+            nim-version: 'stable'
+    steps:
+      - uses: actions/checkout@v6
+
+      - name: Setup Nim
+        id: nim
+        uses: ./.github/actions/setup-nim
+        with:
+          nim-version: ${{ matrix.nim-version }}
+
+      # With the build options of the test tasks in lz4.nimble. All of them run
+      # even if one fails, so that one run shows all the failures.
+      # Only the default ones on macOS and Windows, as in ci.yml.
+      - name: Run the README examples
+        shell: bash # Not PowerShell on Windows.
+        run: |
+          variants=("")
+          if [[ $RUNNER_OS == Linux ]]; then
+            variants+=(-d:danger -d:lz4Safe --mm:refc)
+          fi
+          failed=()
+          for flags in "${variants[@]}"; do
+            echo "::group::treadme ${flags:-(default)}"
+            if ! nim c -r --hints:off $flags tests/treadme.nim; then
+              failed+=("${flags:-(default)}")
+            fi
+            echo "::endgroup::"
+          done
+          if (( ${#failed[@]} )); then
+            echo "::error::README examples failed with: ${failed[*]}"
+            exit 1
+          fi
+
+      # bench/bench.nim links against liblz4, which the examples do not need.
+      # The benchmarks are built also after a failed example, but not after a
+      # failed setup. Only on stable and on Linux, as in ci.yml.
+      - name: Setup lz4
+        id: lz4
+        if: ${{ !cancelled() && steps.nim.outcome == 'success' && matrix.nim-version == 'stable' && runner.os == 'Linux' }}
+        uses: ./.github/actions/setup-lz4
+
+      - name: Build the benchmarks
+        if: ${{ !cancelled() && steps.lz4.outcome == 'success' }}
+        run: nim c --hints:off -d:danger bench/bench.nim
