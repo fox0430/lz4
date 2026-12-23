@@ -205,6 +205,10 @@ different output (level 12 on 2 of the 8 files, ooffice and sao), so
 those rows against 1.11.1 are not a pure speed comparison; at level 9
 the ratios match on every file.
 
+## Documentation
+
+https://fox0430.github.io/lz4/lz4.html
+
 ## License
 
 MIT (`LICENSE`). The compressors (`src/lz4/private/blockimpl.nim`,
