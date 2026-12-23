@@ -133,6 +133,16 @@ proc fuzzDicts(r: var Rng): seq[FuzzDict] =
     let d = randomContent(r, n)
     result.add (d, initFrameDict(d))
 
+proc addPieces(r: var Rng, data: var seq[byte], dict: openArray[byte]) =
+  ## Puts pieces of the dictionary in `data`, so that the compressor finds
+  ## matches in it.
+  if data.len > 100 and dict.len > 0:
+    for _ in 0 .. r.below(5):
+      let at = r.below(data.len - 50)
+      let start = r.below(dict.len)
+      let m = min(50, dict.len - start)
+      data[at ..< at + m] = dict.toOpenArray(start, start + m - 1)
+
 proc dictFrameSome(r: var Rng, e: var FrameEncoder, dicts: seq[FuzzDict]) =
   ## Frames with a prepared dictionary, one-shot and streamed in random
   ## pieces (and flushes), through `e`, which goes on from the frames of
@@ -145,13 +155,7 @@ proc dictFrameSome(r: var Rng, e: var FrameEncoder, dicts: seq[FuzzDict]) =
   if r.below(2) == 0:
     opts.level = [2, 3, 9, 10, 12][r.below(5)]
   var data = randomContent(r, if opts.level >= 2: 30_000 else: 200_000)
-  if data.len > 100 and d.bytes.len > 0:
-    # Pieces of the dictionary, which its state finds.
-    for _ in 0 .. r.below(5):
-      let at = r.below(data.len - 50)
-      let start = r.below(d.bytes.len)
-      let m = min(50, d.bytes.len - start)
-      data[at ..< at + m] = d.bytes[start ..< start + m]
+  addPieces(r, data, d.bytes)
   let expected = compressFrame(data, d.bytes, opts)
   doAssert e.compressFrame(data, d.prepared, opts) == expected,
     "frame with a prepared dictionary differs"
@@ -172,6 +176,55 @@ proc dictFrameSome(r: var Rng, e: var FrameEncoder, dicts: seq[FuzzDict]) =
   e.finish(c)
   f.finish(fc)
   doAssert c == fc, "stream with a prepared dictionary differs"
+
+proc dictDecodeSome(r: var Rng) =
+  ## Frames with a dictionary, as they are (must round trip) and mutated:
+  ## one-shot against streaming. One-shot reads the caller's dictionary, a
+  ## FrameDecoder an exact copy of its last 64 KiB. Mutated offsets can
+  ## refer to data before a dictionary shorter than 64 KiB (they are at most
+  ## 65535), and ASan can see such a read. Not of the last few bytes before
+  ## it, though: those are the header of the seq (its capacity), in the same
+  ## allocation.
+  # 60_000: a large dictionary that offsets can still reach before. With
+  # more than 64 KiB, only the end is used.
+  let dictLen = [5, 3000, 60_000, 65536, 90_000][r.below(5)]
+  # exactCopy: the generators leave spare capacity after the data, where ASan
+  # would not see a read past the end.
+  let dict = exactCopy(
+    if r.below(2) == 0:
+      textLike(dictLen, r.next())
+    else:
+      mixed(dictLen, r.next())
+  )
+  var data = randomContent(r, 100_000)
+  addPieces(r, data, dict)
+  # With the options as drawn: compressFrame would make most of these short
+  # inputs independent frames. Flushes give short blocks, so that the
+  # dictionary is still in reach after the first one.
+  let opts = randomFrameOptions(r)
+  var f = initFrameEncoder(dict, opts, if opts.writeContentSize: data.len else: -1)
+  var stream: seq[byte]
+  var p = 0
+  while p < data.len:
+    let k = min(data.len - p, 1 + r.below([5000, 30_000, 100_000][r.below(3)]))
+    f.write(data.toOpenArray(p, p + k - 1), stream)
+    if r.below(2) == 0:
+      f.flush(stream)
+    p += k
+  f.finish(stream)
+  doAssert decompressFrame(stream, dict, high(int)) == data
+  checkStreamMatchesOneShot(
+    stream, [1 + r.below(5000)], high(int), dict, useDict = true
+  )
+  for _ in 0 ..< 4:
+    let limit =
+      if r.below(2) == 0:
+        high(int)
+      else:
+        r.below(data.len + 100)
+    checkStreamMatchesOneShot(
+      mutate(r, stream), [1 + r.below(5000)], limit, dict, useDict = true
+    )
 
 proc safeFastSome(r: var Rng) =
   ## The safe and the fast versions must agree: the decoders on mutated
@@ -243,6 +296,7 @@ proc main() =
   var rs = initRng(seed xor 0x68E31DA4'u64)
   var rd = initRng(seed xor 0x1B873593'u64)
   var rp = initRng(seed xor 0x27D4EB2F'u64)
+  var rm = initRng(seed xor 0x165667B1'u64)
   let dicts = fuzzDicts(rp)
   var c: BlockCompressor
   var e: FrameEncoder
@@ -255,6 +309,8 @@ proc main() =
       streamSome(rs, e)
     if i mod 64 == 48:
       dictFrameSome(rp, e, dicts)
+    if i mod 64 == 16:
+      dictDecodeSome(rm)
     if i mod 16 == 8:
       safeFastSome(rd)
     let (blk, data) = randomBlock(r, 5000)
