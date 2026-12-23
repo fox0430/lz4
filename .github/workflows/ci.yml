@@ -8,10 +8,9 @@ on:
       - 'src/**'
       - 'tests/**'
       - 'fuzz/**'
-      - 'bench/**'
       - 'lz4.nimble'
-      # tests/treadme.nim runs the examples of README.md.
-      - 'README.md'
+      # Not README.md and bench/, which cannot break the library:
+      # readme-bench.yml checks the changes to them.
       # Not these two documents in the directories above: nothing reads
       # fuzz/README.md, and tests/tframes.nim skips tests/data/README.md.
       # Named one by one, since tframes reads any other file in tests/data.
@@ -91,7 +90,7 @@ jobs:
 
   # The same tests with other build options.
   variants:
-    name: Tests (${{ matrix.task }})
+    name: Tests (${{ matrix.task }}${{ matrix.nim-version != 'stable' && format(' on {0}', matrix.nim-version) || '' }})
     runs-on: ubuntu-latest
     timeout-minutes: 30
     strategy:
@@ -101,11 +100,23 @@ jobs:
           - testDanger
           - testSafe
           - testRefc
+        nim-version:
+          - 'stable'
+        include:
+          # So that readme-bench.yml, which uses these options on the oldest
+          # version too, is not the first to build the library with them.
+          # The job above runs testRefc on it.
+          - task: testDanger
+            nim-version: '2.2.4'
+          - task: testSafe
+            nim-version: '2.2.4'
     steps:
       - uses: actions/checkout@v6
 
       - name: Setup Nim
         uses: ./.github/actions/setup-nim
+        with:
+          nim-version: ${{ matrix.nim-version }}
 
       - name: Setup lz4
         uses: ./.github/actions/setup-lz4
