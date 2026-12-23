@@ -99,10 +99,12 @@ type
     oneShot: bool # decodeAll: own output, each feed has the rest of the input
     stalled: bool # feed stopped before a block that does not fit in `output`
     digest: Xxh32State
-    dict: seq[byte] # the last 64 KiB of the dictionary (empty: none)
+    dict: seq[byte] # initFrameDecoder(dict): the last 64 KiB of the dictionary
+    extDict: ptr UncheckedArray[byte] # decodeAll: the caller's, used instead
+    extDictLen: int
     work: seq[byte] # linked frames: the history before this feed
     winLen: int
-    dictFirst: bool # linked frames: that history is `dict`, not yet in `work`
+    dictFirst: bool # linked frames: that history is the dictionary, not yet in `work`
     histStart: int # linked frames: where this feed's history starts in `output`
 
 const KeptBlockBuffer = blockSizeBytes(bs64KiB) + 4
@@ -547,6 +549,15 @@ proc finish*(
 
 # Decoder
 
+proc init(d: var FrameDecoder, maxOutputSize: int64) {.raises: [Lz4Error].} =
+  ## initFrameDecoder in the new (zeroed) `d`, without making another
+  ## decoder and copying it.
+  if maxOutputSize < 0:
+    raiseLz4(ekInvalidArgument, "maxOutputSize must not be negative")
+  d.ready = true
+  d.maxOutput = maxOutputSize
+  d.outOfRange = ekMalformed
+
 proc initFrameDecoder*(maxOutputSize: int64): FrameDecoder {.raises: [Lz4Error].} =
   ## A streaming decoder for a sequence of frames (normal, skippable and
   ## legacy). `maxOutputSize` limits the total output of all `feed` calls
@@ -557,9 +568,7 @@ proc initFrameDecoder*(maxOutputSize: int64): FrameDecoder {.raises: [Lz4Error].
   ##
   ## Besides `output`, the decoder keeps 128 KiB of history for linked
   ## blocks and a buffer for a block that arrives in pieces.
-  if maxOutputSize < 0:
-    raiseLz4(ekInvalidArgument, "maxOutputSize must not be negative")
-  FrameDecoder(ready: true, maxOutput: maxOutputSize, outOfRange: ekMalformed)
+  result.init(maxOutputSize)
 
 proc initFrameDecoder*(
     dict: openArray[byte], maxOutputSize: int64
@@ -568,7 +577,7 @@ proc initFrameDecoder*(
   ## the dictionary `dict` (used by every frame except legacy ones). The
   ## dictionary id of a frame is not checked, as with `lz4 -D`; `frameInfo`
   ## gives it. An empty `dict` is the same as none.
-  result = initFrameDecoder(maxOutputSize)
+  result.init(maxOutputSize)
   let tail = dictTail(dict.len)
   result.dict = @(dict.toOpenArray(tail, dict.len - 1))
 
@@ -603,6 +612,23 @@ proc checkReady(d: FrameDecoder) {.raises: [Lz4Error].} =
 proc limitLeft(d: FrameDecoder): int64 =
   d.maxOutput - d.total
 
+func dictLen(d: FrameDecoder): int =
+  ## The length of the dictionary in use (0: none).
+  if d.extDict != nil: d.extDictLen else: d.dict.len
+
+func dictData(d: FrameDecoder): ptr UncheckedArray[byte] =
+  ## The dictionary in use: decodeAll's or `dict`. Found on each use, not
+  ## kept: a copy of the decoder would point at the original's `dict`.
+  if d.extDict != nil:
+    d.extDict
+  elif d.dict.len > 0:
+    cast[ptr UncheckedArray[byte]](d.dict[0].unsafeAddr)
+  else:
+    nil
+
+template dictBytes(d: FrameDecoder): untyped =
+  d.dictData.toOpenArray(0, d.dictLen - 1)
+
 func sizeKnown(d: FrameDecoder): bool =
   ## Whether the frame header gives the content size (0 means unknown).
   d.info.hasContentSize and d.info.contentSize != 0
@@ -615,12 +641,11 @@ proc startNormalFrame(d: var FrameDecoder) =
   d.digest = initXxh32()
   if d.sizeKnown and d.info.contentSize > uint64(d.limitLeft):
     raiseLz4(ekLimitExceeded, "the frame content size exceeds maxOutputSize")
-  d.outOfRange =
-    if d.info.hasDictId and d.dict.len == 0: ekUnsupported else: ekMalformed
+  d.outOfRange = if d.info.hasDictId and d.dictLen == 0: ekUnsupported else: ekMalformed
   # The history of linked blocks starts with the dictionary, copied to
   # `work` only when a feed stops inside the frame (see keepHistory).
   d.winLen = 0
-  d.dictFirst = not d.info.blockIndependent and d.dict.len > 0
+  d.dictFirst = not d.info.blockIndependent and d.dictLen > 0
 
 proc growOutput(output: var OutputBuffer, n: int) =
   # Adding nothing always fits, even to an output already past MaxOneBuffer
@@ -713,9 +738,9 @@ proc keepHistory(d: var FrameDecoder, output: openArray[byte]) =
     if d.dictFirst:
       # The end of the dictionary that the next blocks can still reach.
       d.dictFirst = false
-      d.winLen = min(d.dict.len, WindowSize - min(n, WindowSize))
+      d.winLen = min(d.dictLen, WindowSize - min(n, WindowSize))
       if d.winLen > 0:
-        copyMem(d.work[0].addr, d.dict[d.dict.len - d.winLen].addr, d.winLen)
+        copyMem(d.work[0].addr, d.dictData[d.dictLen - d.winLen].addr, d.winLen)
   if n >= WindowSize:
     copyMem(d.work[0].addr, output[output.len - WindowSize].unsafeAddr, WindowSize)
     d.winLen = WindowSize
@@ -792,9 +817,9 @@ proc decodeBlockData(
           # Legacy frames never use the dictionary.
           f(d.dict.toOpenArray(0, -1), before)
         elif d.info.blockIndependent:
-          f(d.dict, before)
+          f(d.dictBytes, before)
         elif d.dictFirst:
-          f(d.dict, d.histStart)
+          f(d.dictBytes, d.histStart)
         else:
           f(d.work.toOpenArray(0, d.winLen - 1), d.histStart)
 
@@ -855,8 +880,13 @@ proc endFrame(d: var FrameDecoder) =
 proc gather(d: var FrameDecoder, input: openArray[byte], pos: var int, n: int): bool =
   ## Collects bytes into `hdr` until it holds `n`; true when it does.
   let take = min(n - d.hdrLen, input.len - pos)
-  for k in 0 ..< take:
-    d.hdr[d.hdrLen + k] = input[pos + k]
+  if take == 4:
+    # In one store: the 4-byte read of `hdr` that follows (magic number,
+    # block header, checksum or size) would wait for stores of each byte.
+    copyMem(d.hdr[d.hdrLen].addr, input[pos].unsafeAddr, 4)
+  else:
+    for k in 0 ..< take:
+      d.hdr[d.hdrLen + k] = input[pos + k]
   d.hdrLen += take
   pos += take
   d.hdrLen == n
@@ -1088,10 +1118,18 @@ proc finish*(d: var FrameDecoder) {.raises: [Lz4Error].} =
 # One-shot decompression
 
 proc decodeAll(
-    d: var FrameDecoder, src: openArray[byte], output: var OutputBuffer
+    src, dict: openArray[byte], maxOutputSize: int, output: var OutputBuffer
 ) {.raises: [Lz4Error].} =
   ## Decodes `src` into the empty `output`, which an exception leaves
-  ## empty.
+  ## empty, with a new decoder. It reads the last 64 KiB of `dict` where
+  ## they are, without the copy of initFrameDecoder (the decoder does not
+  ## outlive the call).
+  var d: FrameDecoder
+  d.init(maxOutputSize)
+  let tail = dictTail(dict.len)
+  if dict.len > 0:
+    d.extDict = cast[ptr UncheckedArray[byte]](dict[tail].unsafeAddr)
+    d.extDictLen = dict.len - tail
   var o: typeof(output)
   d.oneShot = true
   var pos = 0
@@ -1116,8 +1154,7 @@ proc decompressFrame*(
   ## frame with a dictionary id needs a dictionary that was not given, and
   ## ekInvalidArgument when `maxOutputSize` is negative. The blocks are
   ## checked as `decompressBlock` checks them (the end rules are not).
-  var d = initFrameDecoder(maxOutputSize)
-  d.decodeAll(src, result)
+  decodeAll(src, [], maxOutputSize, result)
 
 proc decompressFrame*(
     src: openArray[byte], dict: openArray[byte], maxOutputSize: int
@@ -1126,21 +1163,23 @@ proc decompressFrame*(
   ## with the dictionary `dict` (`lz4 -D`). The dictionary is used whether
   ## or not a frame has a dictionary id, and the id is not checked; every
   ## frame starts from the dictionary again. Legacy frames never use it.
-  var d = initFrameDecoder(dict, maxOutputSize)
-  d.decodeAll(src, result)
+  decodeAll(src, dict, maxOutputSize, result)
 
 proc decompress*(s: string, maxOutputSize: int): string {.raises: [Lz4Error].} =
   ## Decompresses the LZ4 frames in `s` (see `decompressFrame`).
-  var d = initFrameDecoder(maxOutputSize)
-  d.decodeAll(s.toOpenArrayByte(0, s.high), result)
+  decodeAll(s.toOpenArrayByte(0, s.high), [], maxOutputSize, result)
 
 proc decompress*(
     s: string, dict: string, maxOutputSize: int
 ): string {.raises: [Lz4Error].} =
   ## Same as `decompress(s, maxOutputSize)` for frames compressed with the
   ## dictionary `dict` (see `decompressFrame(src, dict, maxOutputSize)`).
-  var d = initFrameDecoder(dict.toOpenArrayByte(0, dict.high), maxOutputSize)
-  d.decodeAll(s.toOpenArrayByte(0, s.high), result)
+  decodeAll(
+    s.toOpenArrayByte(0, s.high),
+    dict.toOpenArrayByte(0, dict.high),
+    maxOutputSize,
+    result,
+  )
 
 # One-shot compression
 

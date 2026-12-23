@@ -816,6 +816,30 @@ suite "FrameDecoder":
         discard decompress(toString(f), "", high(int))
       check decompressFrame(f, zeros(10), high(int)).len == 31
 
+  test "a copy of a decoder with a dictionary reads its own copy of it":
+    privateAccess(FrameDecoder)
+    let dict = textLike(100_000, 401)
+    let data = textLike(150_000, 402)
+    for indep in [true, false]:
+      let f = compressFrame(data, dict, FrameOptions(blockIndependent: indep))
+      let stream = f & f
+      # Between the frames (the second starts from the dictionary again),
+      # inside the first block of the second (a linked frame still needs the
+      # dictionary there), and further on.
+      for cut in [f.len, f.len + 100, f.len + f.len div 2]:
+        var d = initFrameDecoder(dict, high(int64))
+        var output: seq[byte]
+        d.feedAll(stream.toOpenArray(0, cut - 1), output)
+        var copy = d
+        # Overwritten, not only freed: freed memory may still hold the
+        # dictionary (it does with --mm:refc).
+        for b in d.dict.mitems:
+          b = 0
+        d = initFrameDecoder(high(int64))
+        copy.feedAll(stream.toOpenArray(cut, stream.high), output)
+        copy.finish()
+        check output == data & data
+
 suite "readFrameInfo":
   test "one byte at a time up to the end of the header":
     # The encoder writes the options as given (compressFrame would pick 64
