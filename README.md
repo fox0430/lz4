@@ -67,8 +67,9 @@ assert decompressBlock(blkWithDict, dict, maxOutputSize = data.len) == data
 To compress many blocks or frames, reuse a `BlockCompressor`
 (`compressBlockInto`) or a `FrameEncoder` (`compressFrame(e, src, opts)`,
 `reset`), which keep their tables, and prepare a dictionary once with
-`initBlockDict` or `initFrameDict`. The API documentation (`nimble docs`)
-has examples.
+`initBlockDict` or `initFrameDict`. The
+[API documentation](https://fox0430.github.io/lz4/) (of the main branch;
+`nimble docs` builds it locally) has examples.
 
 Streaming, for data that does not fit in memory or arrives in pieces:
 

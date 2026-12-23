@@ -1,8 +1,8 @@
 ## Pure Nim implementation of the LZ4 block and frame formats.
 ##
 ## This module exports the public API: `lz4/types`, `lz4/blocks`,
-## `lz4/frames` and `lz4/streaming`. `lz4/streamio` is imported on its own;
-## the modules under `lz4/private/` are internal.
+## `lz4/frames` and `lz4/streaming`. [lz4/streamio](lz4/streamio.html) is
+## imported on its own; the modules under `lz4/private/` are internal.
 ##
 ## Frames (`compressFrame`, `decompress`) are the format of the `lz4` tool.
 ## Blocks (`compressBlock`, ...) are the raw format, without length or
