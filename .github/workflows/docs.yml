@@ -1,0 +1,94 @@
+name: Publish docs
+
+# Publishes the API documentation of main to GitHub Pages. PRs only build it
+# (the docs job of ci.yml). The repository's Pages source must be set to
+# "GitHub Actions".
+
+on:
+  push:
+    paths:
+      - '.github/workflows/docs.yml'
+      - '.github/actions/setup-nim/**'
+      - 'src/**'
+      - 'lz4.nimble'
+    branches:
+      - main
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+# One deployment at a time. A running one finishes, and of the runs waiting
+# for it only the latest is kept. Per ref, so that a manual run on another
+# branch, which skips its jobs, does not take the place of a waiting main run.
+concurrency:
+  group: pages-${{ github.ref }}
+  cancel-in-progress: false
+
+jobs:
+  build:
+    name: Build the API documentation
+    if: github.ref == 'refs/heads/main'
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    outputs:
+      artifact: ${{ steps.artifact.outputs.name }}
+    steps:
+      - uses: actions/checkout@v6
+
+      - name: Setup Nim
+        uses: ./.github/actions/setup-nim
+
+      - name: Build the API documentation (runs the examples)
+        run: nimble docs -y
+
+      # Named per attempt: deploy-pages fails when a re-run leaves two
+      # artifacts of the same name. An output, since a re-run of the deploy
+      # job alone needs the name from the attempt that built the pages.
+      - name: Name the artifact
+        id: artifact
+        run: echo "name=github-pages-${{ github.run_attempt }}" >> "$GITHUB_OUTPUT"
+
+      - name: Upload the pages
+        uses: actions/upload-pages-artifact@v5
+        with:
+          name: ${{ steps.artifact.outputs.name }}
+          path: htmldocs
+          # The default, 1 day, is short for a later re-run of the deploy job.
+          retention-days: 7
+
+  deploy:
+    name: Deploy to GitHub Pages
+    needs: build
+    runs-on: ubuntu-latest
+    # More than the 10 minutes deploy-pages waits, so that it reports its own
+    # timeout.
+    timeout-minutes: 15
+    permissions:
+      actions: read
+      pages: write
+      id-token: write
+    environment:
+      name: github-pages
+      url: ${{ steps.deployment.outputs.page_url }}
+    steps:
+      # A re-run of an old run must not replace newer pages. Not a comparison
+      # with the head of main: a commit outside the paths above starts no run.
+      - name: Look for a newer deployment
+        id: newer
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          latest=$(gh api "repos/$GITHUB_REPOSITORY/actions/workflows/docs.yml/runs?branch=main&status=success&per_page=100" \
+            --jq '[.workflow_runs[].run_number] | max // 0')
+          if [ "$latest" -gt "$GITHUB_RUN_NUMBER" ]; then
+            echo "::notice::Not deployed: run #$latest has published newer pages"
+            echo "found=true" >> "$GITHUB_OUTPUT"
+          fi
+
+      - name: Deploy
+        id: deployment
+        if: steps.newer.outputs.found != 'true'
+        uses: actions/deploy-pages@v5
+        with:
+          artifact_name: ${{ needs.build.outputs.artifact }}
